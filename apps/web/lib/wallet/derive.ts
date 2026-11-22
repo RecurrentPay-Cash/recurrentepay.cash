@@ -44,10 +44,13 @@ export function addressFromPubkey(
     type: CashAddressType.p2pkh,
     payload: pkh,
   });
-  if (typeof encoded !== "string") {
-    throw new Error("failed to encode cash address");
+  // libauth v3 returns `{ address }` (or an error object); the caller needs the
+  // cashaddr string.
+  if (typeof encoded === "string") return encoded;
+  if (typeof encoded === "object" && encoded !== null && "address" in encoded) {
+    return (encoded as { address: string }).address;
   }
-  return encoded;
+  throw new Error("failed to encode cash address");
 }
 
 /** Decode a cashaddr to its pkh hex, or `null` when it is not a valid P2PKH. */
