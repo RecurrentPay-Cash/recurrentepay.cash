@@ -162,7 +162,7 @@ Pre-work disclosure: contracts+contract-tests are the ONLY items done before Nov
 - [ ] 8.6 Scheduler: due scan loop, buffer-warning trigger
 - [ ] 8.7 REST API: subscriptions by party, detail (incl. arrears `n'`), notifications, auto-cancel policy config
 - [ ] 8.8 Tests: cycle logic, idempotency, degradation paths, escrow-derivation parity with the contract
-- [ ] 8.9 Auto-cancel policy (supportee opt-in): inactive-period threshold, pre-fire notification + grace window, top-up cancels the policy
+- [ ] 8.9 Auto-cancel policy (supportee opt-in): inactive-period threshold, pre-fire notification + grace window, reactivation cancels the policy
 - [ ] 8.10 **Consolidation sweep** — fold stray funds UTXOs into the escrow (`fund`) and clear
   foreign tokens to the supporter, so cancel cannot strand them
 - [ ] 8.11 **Genesis validation** — on discovery, validate the genesis tx (one `mutable` state NFT,
@@ -186,6 +186,8 @@ Pre-work disclosure: contracts+contract-tests are the ONLY items done before Nov
 - [ ] 9.7 Content-gating demo page (**escrow-based**: `escrow ≥ payable` via API, not the clock) — supportee-side differentiator
 - [ ] 9.8 TxServer API client + polling
 - [ ] 9.9 Branding: logos (repo root assets), favicon, polish
+- [x] 9.10 Mobile hamburger menu — collapse nav/actions below `md`; **Connect wallet first** (it
+  overflows on mobile), then links, notifications, theme (app + demo navbars)
 
 ### 10. End-to-end on chipnet
 - [ ] 10.1 E2E script: create (A+B modes, token+oracle) → pull by txserver → cancel

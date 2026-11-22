@@ -49,6 +49,9 @@ event and disclosed in the README and submission, per hackathon rules.
   - `openspec/changes/recurrent-pay-mvp/specs/web-app/spec.md`
   - `openspec/changes/recurrent-pay-mvp/specs/platform/spec.md`
 - **Affected code:** new monorepo — `apps/web`, `apps/txserver`, `packages/contracts`, `packages/shared`
+- **Design context:** `PRODUCT.md` (product truth: users, Three-Layer Rule, constraints, brand
+  commitments) and `DESIGN.md` (design brief: logo concept, palette, typography, surfaces, Do's and
+  Don'ts). Both are at the repo root and are the reference for Developer and Reviewer.
 - **Linked Taiga stories:**
   - **Contracts Prep** (milestone 1): US #1–#6 — toolchain, token contract (core + advanced), oracle contract, test suite, freeze + smoke
   - **BCH BLAZE Hackathon** (milestone 2): US #7–#19 — monorepo, shared pkg, txserver (watcher/executor/API), web app (connect/create/dashboard/detail), E2E, receipts (cuttable), deploy, submission

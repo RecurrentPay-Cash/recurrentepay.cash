@@ -183,9 +183,9 @@ the supporter (`withdraw`), and foreign-category tokens are cleared to the suppo
 - **THEN** the txserver first consolidates (sweeping the stray and clearing the foreign token)
   so the cancel does not leave them unspendable
 
-#### Scenario: Top-up during grace cancels the policy
+#### Scenario: Reactivation during grace cancels the policy
 - **GIVEN** the same subscription inside the grace window
-- **WHEN** the supporter tops up enough to cover the arrears
+- **WHEN** the supporter reactivates (or tops up enough to cover the arrears)
 - **THEN** the auto-cancel does not fire and the subscription returns to active
 
 ### Requirement: Scheduled cancellation (delegated broadcast)

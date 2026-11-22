@@ -1,0 +1,228 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-22T08:45:19Z",
+  "title": "Design System: RecurrentPay.Cash",
+  "extensions": {
+    "colorMeta": {
+      "green-500": {
+        "role": "primary",
+        "displayName": "BCH Green",
+        "canonical": "#0AC18E",
+        "tonalRamp": ["#034B3B", "#046A52", "#068968", "#08A87B", "#0AC18E", "#2ED096", "#5FDCB0", "#93E8CB"]
+      },
+      "cyan-400": {
+        "role": "primary",
+        "displayName": "Current Cyan",
+        "canonical": "#00E5E6",
+        "tonalRamp": ["#003A3B", "#00595A", "#007F80", "#00A6A7", "#00C8C9", "#00E5E6", "#32FFFF", "#8AFFFF"]
+      },
+      "cyan-500": {
+        "role": "primary",
+        "displayName": "Action Cyan",
+        "canonical": "#00C8C9",
+        "tonalRamp": ["#003A3B", "#00595A", "#007F80", "#00A6A7", "#00C8C9", "#00E5E6", "#32FFFF", "#8AFFFF"]
+      },
+      "cyan-300": {
+        "role": "primary",
+        "displayName": "Bright Cyan",
+        "canonical": "#32FFFF",
+        "tonalRamp": ["#003A3B", "#00595A", "#007F80", "#00A6A7", "#00C8C9", "#00E5E6", "#32FFFF", "#8AFFFF"]
+      },
+      "canvas": {
+        "role": "neutral",
+        "displayName": "Canvas",
+        "canonical": "#F6F8F8",
+        "tonalRamp": ["#0B0F0E", "#141A18", "#1B2422", "#26302D", "#4B5563", "#8A9491", "#C7D0CE", "#F6F8F8"]
+      },
+      "paper": {
+        "role": "neutral",
+        "displayName": "Paper",
+        "canonical": "#FFFFFF",
+        "tonalRamp": ["#0B0F0E", "#141A18", "#26302D", "#4B5563", "#8A9491", "#C7D0CE", "#E5E9E8", "#FFFFFF"]
+      },
+      "paper-muted": {
+        "role": "neutral",
+        "displayName": "Paper Muted",
+        "canonical": "#F6F8F8",
+        "tonalRamp": ["#0B0F0E", "#141A18", "#1B2422", "#26302D", "#4B5563", "#8A9491", "#C7D0CE", "#F6F8F8"]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "#0B0F0E",
+        "tonalRamp": ["#0B0F0E", "#141A18", "#1B2422", "#26302D", "#4B5563", "#6B7280", "#A7B0AE", "#F6F8F8"]
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "Hairline Border",
+        "canonical": "#E5E9E8",
+        "tonalRamp": ["#0B0F0E", "#1B2422", "#26302D", "#4B5563", "#8A9491", "#C7D0CE", "#E5E9E8", "#F6F8F8"]
+      },
+      "warning": {
+        "role": "secondary",
+        "displayName": "Attention Amber",
+        "canonical": "#F5A524",
+        "tonalRamp": ["#4D2E00", "#7A4A00", "#A86A00", "#D18A00", "#F5A524", "#F7B84F", "#FACB7A", "#FDE6B8"]
+      },
+      "danger": {
+        "role": "tertiary",
+        "displayName": "Destructive Red",
+        "canonical": "#E5484D",
+        "tonalRamp": ["#4A1215", "#7A1F23", "#B02C31", "#D63A40", "#E5484D", "#EA6A6E", "#F08C8F", "#F9C4C6"]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Marketing headlines and page h1s." },
+      "headline": { "displayName": "Headline", "purpose": "Section headers and dialog titles." },
+      "title": { "displayName": "Title", "purpose": "Card titles and plan names." },
+      "body": { "displayName": "Body", "purpose": "Descriptions and help copy." },
+      "body-sm": { "displayName": "Body Small", "purpose": "Metadata, hints, secondary copy." },
+      "label": { "displayName": "Label", "purpose": "Status chips, kickers, captions." }
+    },
+    "shadows": [
+      { "name": "sm", "value": "0 1px 2px rgba(11, 15, 14, 0.06)", "purpose": "Resting interactive cards and subtle lift." },
+      { "name": "md", "value": "0 4px 16px rgba(11, 15, 14, 0.1)", "purpose": "Hover lift, dropdowns, popovers." },
+      { "name": "lg", "value": "0 12px 32px rgba(11, 15, 14, 0.16)", "purpose": "Modals and the signing sheet." }
+    ],
+    "motion": [
+      { "name": "color-transition", "value": "transition: background-color .15s ease, border-color .15s ease, color .15s ease", "purpose": "Default state transition on buttons, links, tabs." },
+      { "name": "skeleton-pulse", "value": "animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite", "purpose": "Skeleton loading blocks." },
+      { "name": "spinner", "value": "animation: spin 1s linear infinite", "purpose": "Loading spinners inside buttons." }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "768px" },
+      { "name": "lg", "value": "1024px" },
+      { "name": "xl", "value": "1280px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Cyan action button for the one primary action on a screen.",
+      "html": "<button class=\"ds-btn-primary\">Subscribe</button>",
+      "css": ".ds-btn-primary { display:inline-flex; align-items:center; justify-content:center; gap:8px; height:40px; padding:0 16px; border:0; border-radius:var(--radius-md); background:var(--color-cyan-500); color:var(--color-on-accent); font-family:var(--font-body), system-ui, sans-serif; font-size:1rem; font-weight:500; cursor:pointer; transition:background-color .15s ease; } .ds-btn-primary:hover { background:var(--color-cyan-600); } .ds-btn-primary:focus-visible { outline:none; box-shadow:0 0 0 2px var(--color-canvas), 0 0 0 4px var(--color-focus); } .ds-btn-primary:disabled { opacity:.5; pointer-events:none; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Paper-fill bordered button for a secondary action.",
+      "html": "<button class=\"ds-btn-secondary\">Cancel</button>",
+      "css": ".ds-btn-secondary { display:inline-flex; align-items:center; justify-content:center; gap:8px; height:40px; padding:0 16px; border:1px solid var(--color-border); border-radius:var(--radius-md); background:var(--color-paper); color:var(--color-ink); font-family:var(--font-body), system-ui, sans-serif; font-size:1rem; font-weight:500; cursor:pointer; transition:background-color .15s ease; } .ds-btn-secondary:hover { background:var(--color-paper-muted); } .ds-btn-secondary:focus-visible { outline:none; box-shadow:0 0 0 2px var(--color-canvas), 0 0 0 4px var(--color-focus); }"
+    },
+    {
+      "name": "Ghost Button",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "Text-only cyan button for tertiary actions.",
+      "html": "<button class=\"ds-btn-ghost\">View details</button>",
+      "css": ".ds-btn-ghost { display:inline-flex; align-items:center; justify-content:center; gap:8px; height:40px; padding:0 16px; border:0; border-radius:var(--radius-md); background:transparent; color:var(--color-cyan-700); font-family:var(--font-body), system-ui, sans-serif; font-size:1rem; font-weight:500; cursor:pointer; transition:background-color .15s ease; } .ds-btn-ghost:hover { background:var(--color-cyan-50); } .ds-btn-ghost:focus-visible { outline:none; box-shadow:0 0 0 2px var(--color-canvas), 0 0 0 4px var(--color-focus); }"
+    },
+    {
+      "name": "Destructive Button",
+      "kind": "button",
+      "refersTo": "button-destructive",
+      "description": "Red filled button reserved for destructive actions like cancel and remove.",
+      "html": "<button class=\"ds-btn-danger\">Remove</button>",
+      "css": ".ds-btn-danger { display:inline-flex; align-items:center; justify-content:center; gap:8px; height:40px; padding:0 16px; border:0; border-radius:var(--radius-md); background:var(--color-danger); color:#fff; font-family:var(--font-body), system-ui, sans-serif; font-size:1rem; font-weight:500; cursor:pointer; transition:filter .15s ease; } .ds-btn-danger:hover { filter:brightness(.95); } .ds-btn-danger:focus-visible { outline:none; box-shadow:0 0 0 2px var(--color-canvas), 0 0 0 4px var(--color-focus); }"
+    },
+    {
+      "name": "Text Input",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Bordered paper input; focus shifts the border green with a focus ring.",
+      "html": "<input class=\"ds-input\" type=\"text\" placeholder=\"Amount\" />",
+      "css": ".ds-input { height:40px; width:100%; padding:0 12px; border:1px solid var(--color-border); border-radius:var(--radius-md); background:var(--color-paper); color:var(--color-ink); font-family:var(--font-body), system-ui, sans-serif; font-size:1rem; box-sizing:border-box; transition:border-color .15s ease, box-shadow .15s ease; } .ds-input::placeholder { color:var(--color-ink-subtle); } .ds-input:focus { outline:none; border-color:var(--color-green-500); box-shadow:0 0 0 2px color-mix(in srgb, var(--color-focus) 50%, transparent); } .ds-input:disabled { opacity:.5; cursor:not-allowed; }"
+    },
+    {
+      "name": "Card",
+      "kind": "card",
+      "refersTo": "card",
+      "description": "Raised paper surface on canvas with a hairline border and no resting shadow.",
+      "html": "<div class=\"ds-card\"><strong style=\"font-family:var(--font-body)\">Pro plan</strong><p style=\"margin:4px 0 0; color:var(--color-ink-muted); font-size:.875rem\">10.00 USD / 30 days</p></div>",
+      "css": ".ds-card { padding:20px; border:1px solid var(--color-border); border-radius:var(--radius-xl); background:var(--color-paper); color:var(--color-ink); font-family:var(--font-body), system-ui, sans-serif; }"
+    },
+    {
+      "name": "Status Chip (Active)",
+      "kind": "chip",
+      "refersTo": "chip",
+      "description": "Green pill that marks an active subscription. Always paired with the text label.",
+      "html": "<span class=\"ds-chip-active\">Active</span>",
+      "css": ".ds-chip-active { display:inline-flex; align-items:center; border-radius:999px; padding:4px 12px; background:var(--color-green-50); color:var(--color-green-800); font-family:var(--font-body), system-ui, sans-serif; font-size:.75rem; font-weight:600; line-height:1.2; letter-spacing:.04em; }"
+    },
+    {
+      "name": "Status Chip (Paused)",
+      "kind": "chip",
+      "refersTo": "chip",
+      "description": "Amber-on-warning-background pill for paused subscriptions with arrears.",
+      "html": "<span class=\"ds-chip-paused\">Paused · 2 in arrears</span>",
+      "css": ".ds-chip-paused { display:inline-flex; align-items:center; border-radius:999px; padding:4px 12px; background:var(--color-warning-bg); color:#8a5a00; font-family:var(--font-body), system-ui, sans-serif; font-size:.75rem; font-weight:600; line-height:1.2; letter-spacing:.04em; }"
+    },
+    {
+      "name": "Tabs",
+      "kind": "nav",
+      "refersTo": "tab-selected",
+      "description": "Pill tab group; the selected tab is cyan, others are muted ink.",
+      "html": "<div class=\"ds-tabs\"><button class=\"ds-tab is-selected\">Supporters</button><button class=\"ds-tab\">Supportees</button><button class=\"ds-tab\">Both</button></div>",
+      "css": ".ds-tabs { display:inline-flex; gap:4px; padding:4px; border:1px solid var(--color-border); border-radius:999px; background:var(--color-paper); } .ds-tab { border:0; border-radius:999px; padding:6px 12px; background:transparent; color:var(--color-ink-muted); font-family:var(--font-body), system-ui, sans-serif; font-size:.875rem; cursor:pointer; transition:background-color .15s ease, color .15s ease; } .ds-tab:hover { color:var(--color-ink); } .ds-tab.is-selected { background:var(--color-cyan-500); color:var(--color-on-accent); } .ds-tab:focus-visible { outline:none; box-shadow:0 0 0 2px var(--color-focus); }"
+    },
+    {
+      "name": "Empty State",
+      "kind": "custom",
+      "description": "Dashed card with an icon, headline, one-line description, and a single action.",
+      "html": "<div class=\"ds-empty\"><div style=\"font-size:24px;color:var(--color-ink-subtle)\">&#9711;</div><strong class=\"ds-empty-title\">No subscriptions yet</strong><p class=\"ds-empty-desc\">Subscribe to a plan to see it here.</p><button class=\"ds-empty-action\">Browse plans</button></div>",
+      "css": ".ds-empty { display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:48px 24px; border:1px dashed var(--color-border); border-radius:var(--radius-xl); background:var(--color-paper); font-family:var(--font-body), system-ui, sans-serif; } .ds-empty-title { margin-top:12px; color:var(--color-ink); font-size:1.25rem; font-weight:600; } .ds-empty-desc { margin-top:4px; max-width:24rem; color:var(--color-ink-muted); font-size:.875rem; } .ds-empty-action { margin-top:16px; height:40px; padding:0 16px; border:0; border-radius:var(--radius-md); background:var(--color-cyan-500); color:var(--color-on-accent); font-size:1rem; font-weight:500; cursor:pointer; } .ds-empty-action:hover { background:var(--color-cyan-600); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Recurring Current",
+    "overview": "RecurrentPay.Cash is a payments app where money moves in a steady, repeating current and never pools in someone else's account. The visual system reads like a well-run utility: calm, legible, and precise about money, with one bright current of color running through it. It is a techy fintech brand — closer to a modern wallet than a bank — trustworthy without being cold, energetic without being flashy.\n\nThe mark carries the whole idea in one glyph: a coin/loop ring, a Bitcoin-style B, a calendar chip, and an arrow breaking forward. The palette is that glyph's two-stop gradient (green → cyan) used sparingly. Most of the screen is paper or near-white with black ink; the gradient is the current that draws the eye to the one thing that matters on each screen — the amount due, the action to take, or the state of the subscription.\n\nThis is an Operate surface first (dashboards, wizards, actions) with a Persuade marketing site in front of it and a Read docs surface beside it. Ambition shows as precision and restraint in the app, and as confident brand-forward composition on the marketing site.",
+    "keyCharacteristics": [
+      "One bright current of color (the green→cyan gradient) on a quiet paper/ink base.",
+      "Money is always legible: exact amounts, clear states, no ambiguity between active, paused (with its arrears count), and canceled.",
+      "Role-aware: every screen answers who am I here — supporter, supportee, or both?",
+      "Flat, precise surfaces; depth only as a response to state.",
+      "Honest about the machinery: no 0-conf chip, no recover button, no network badge in production — but real disclosures where obligations exist.",
+      "Dark mode is a first-class theme, implemented by overriding neutral tokens only."
+    ],
+    "rules": [
+      { "name": "The Gradient-Is-the-Mark Rule", "body": "The green→cyan linear gradient (green-500 → cyan-400) is the brand's signature move. Use it on the logo and on exactly one accent element per screen (a primary CTA, an active-state bar). Never tint a whole background with it.", "section": "colors" },
+      { "name": "The One-Current Rule", "body": "Color is the point, so use it on ≤10% of any given screen. On a dashboard, the gradient marks the amount due or the primary action — everything else is ink on paper.", "section": "colors" },
+      { "name": "The Cyan-Action Rule", "body": "Cyan drives interactivity: primary buttons, tabs, links, focus. Green is never the click me color — that keeps us distinct from the sea of green BCH products.", "section": "colors" },
+      { "name": "The Green-Is-State Rule", "body": "Green is reserved for money/state: success, active, funded, paid. A green element always means good / flowing, never press this.", "section": "colors" },
+      { "name": "The State-Is-Color Rule", "body": "Active, paused (with its arrears count), and canceled must be distinguishable by color and label, never by color alone. Green reads as flowing/active; a paused or lapsed sub is never green.", "section": "colors" },
+      { "name": "The Canceled-Is-Neutral Rule", "body": "Canceled is an expected, terminal outcome, not an error — keep it neutral (ink-muted on paper). Red (danger) is reserved for destructive actions and actual errors, so it never means this subscription was canceled.", "section": "colors" },
+      { "name": "The Dark-Override Rule", "body": "Dark mode swaps the neutral tokens only. Never recolor the brand current or invert the full palette; the green→cyan gradient is the same current in both themes.", "section": "colors" },
+      { "name": "The Tabular-Money Rule", "body": "Anywhere amounts are compared or stacked (dashboards, receipts, diffs), set them in tabular figures. Money that shifts width while updating is a trust failure.", "section": "typography" },
+      { "name": "The Flat-At-Rest Rule", "body": "Surfaces are flat until the user can act on them. Shadow is a response to state, never decoration.", "section": "elevation" },
+      { "name": "The Hairline-Before-Shadow Rule", "body": "Reach for a 1px border first. Shadows are for true overlays (dialogs, dropdowns) and hover feedback, not for making cards pop.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do keep the green→cyan gradient as the single current: one accent element per screen.",
+      "Do use cyan for primary actions, tabs, and links; reserve green for money/state (active, funded, paid).",
+      "Do state subscription state with a label plus color, and never rely on color alone.",
+      "Do use tabular figures for all amounts and align money columns.",
+      "Do label every subscription by the viewer's role, and support dual-role switching.",
+      "Do show exact amounts in every action preview (reactivate, withdraw, cancel, top-up).",
+      "Do treat 0-conf as final — update balances and status immediately with no pending chip.",
+      "Do disclose the platform service-key kill switch on the cancel card.",
+      "Do keep the covenant as the authority for on-chain terms; channels/plans/benefits are off-chain metadata and presented as such.",
+      "Do keep cards lifted above the page (paper on canvas) in both themes."
+    ],
+    "donts": [
+      "Don't show a network indicator in the production app (mainnet only). The demo subdomain is the single exception.",
+      "Don't make green the default action color.",
+      "Don't add a manual recover button; recovery is automatic and the UI only explains it.",
+      "Don't show a 0-conf or pending confirmation state, or gate values on block confirmation.",
+      "Don't let a plan edit silently change a live subscription's terms — route it through the mutual-consent modify diff flow.",
+      "Don't imply the covenant enforces off-chain policy (benefits, plan visibility, content).",
+      "Don't mix assets in copy: one subscription is BCH or a stablecoin, never both.",
+      "Don't build any Out of MVP Scope feature into the design thread (browse/search, CMS uploads, multi-channel, NFT login, fiat on-ramp, i18n, etc.).",
+      "Don't reach for sharp, corporate-angular geometry; the brand is rounded and friendly.",
+      "Don't give cards a resting drop shadow or use paper-muted as a card body — it collapses elevation and inverts in dark mode."
+    ]
+  }
+}
