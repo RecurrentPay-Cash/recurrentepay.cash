@@ -3,8 +3,8 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
+    "dev": "next dev --webpack",
+    "build": "next build --webpack",
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -15,10 +15,12 @@
     "@wizardconnect/core": "0.2.11",
     "@wizardconnect/dapp": "0.2.8",
     "@wizardconnect/react": "0.2.7",
+    "contracts": "workspace:*",
     "lucide-react": "^1.77.0",
     "next": "16.4.6",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "shared": "workspace:*"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",

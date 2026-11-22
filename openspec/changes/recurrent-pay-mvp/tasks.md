@@ -395,6 +395,11 @@ Pre-work disclosure: contracts+contract-tests are the ONLY items done before Nov
   signs transactions, not messages). Session persisted in `localStorage`.
 - [ ] 9.3 Create wizard: asset/mode pickers, params preview (fee shown), two-tx creation flow via the
   shared creation builder (carrier → category → address → creation), funding tx build + sign
+  — **Wired to the shared builder:** `lib/creation-flow.ts` (`buildCarrier → wallet sign → derive
+  category → buildCreation → wallet sign/broadcast → discover → link`) and `SubscribeWizard` calls
+  it. Remaining: the plan data must carry `fundsCategory` / `supporteePkh` / `servicePkh`
+  (channel/plan API), and the wallet UTXO source (`/wallet/utxos`, handoff §3) must land. Oracle
+  creation is still pending in the builder.
 - [x] 9.4 Dashboard: sub cards (status, next payment, escrow), role-aware actions; **paused cards** —
   supporter sees "reactivate to resume" (no top-up), supportee sees "paused for X periods — awaiting
   reactivation" + auto-cancel/cancel links

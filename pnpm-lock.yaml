@@ -95,6 +95,9 @@ importers:
       '@wizardconnect/react':
         specifier: 0.2.7
         version: 0.2.7(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@5.7.2)
+      contracts:
+        specifier: workspace:*
+        version: link:../../packages/contracts
       lucide-react:
         specifier: ^1.77.0
         version: 1.77.0(@types/react@19.3.0)(react@19.3.1)
@@ -107,6 +110,9 @@ importers:
       react-dom:
         specifier: 19.3.1
         version: 19.3.1(react@19.3.1)
+      shared:
+        specifier: workspace:*
+        version: link:../../packages/shared
     devDependencies:
       '@tailwindcss/postcss':
         specifier: ^4

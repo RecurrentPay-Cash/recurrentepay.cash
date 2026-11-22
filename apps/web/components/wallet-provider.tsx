@@ -64,6 +64,7 @@ export interface WalletContextValue {
     unsignedHex: string;
     sourceOutputs: unknown[];
     inputPaths: Array<[number, string, number]>;
+    broadcast?: boolean;
   }) => Promise<string>;
   /** Fetch the connected wallet's UTXOs (authenticated). */
   walletUtxos: (query?: { pkh?: string; address?: string }) => Promise<WalletUtxo[]>;
@@ -173,13 +174,14 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       unsignedHex: string;
       sourceOutputs: unknown[];
       inputPaths: Array<[number, string, number]>;
+      broadcast?: boolean;
     }): Promise<string> => {
       if (manager === null) throw new Error("No wallet connected.");
       const response = await manager.signTransaction({
         transaction: {
           transaction: request.unsignedHex,
           sourceOutputs: request.sourceOutputs as never[],
-          broadcast: false,
+          broadcast: request.broadcast ?? false,
         },
         inputPaths: request.inputPaths,
       });

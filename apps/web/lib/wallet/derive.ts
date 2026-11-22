@@ -65,3 +65,13 @@ export function pkhFromAddress(address: string): string | null {
 export function isP2pkhAddress(address: string): boolean {
   return pkhFromAddress(address) !== null;
 }
+
+/** The P2PKH locking bytecode (`76a914<pkh>88ac`) for a compressed pubkey. */
+export function p2pkhLockingBytecode(pubkey: Uint8Array): string {
+  return "76a914" + pkhFromPubkey(pubkey) + "88ac";
+}
+
+/** The P2PKH locking bytecode for a 20-byte pkh hex. */
+export function p2pkhLockFromPkh(pkhHex: string): string {
+  return "76a914" + pkhHex.toLowerCase() + "88ac";
+}
