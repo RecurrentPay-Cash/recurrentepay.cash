@@ -55,6 +55,15 @@ event and disclosed in the README and submission, per hackathon rules.
 - **Linked Taiga stories:**
   - **Contracts Prep** (milestone 1): US #1–#6 — toolchain, token contract (core + advanced), oracle contract, test suite, freeze + smoke
   - **BCH BLAZE Hackathon** (milestone 2): US #7–#19 — monorepo, shared pkg, txserver (watcher/executor/API), web app (connect/create/dashboard/detail), E2E, receipts (cuttable), deploy, submission
+  - **Deferred review findings** (milestone 2): US #20–#23 — from `packages/contracts/reviews/2026-11-21-txserver-slice1.md`:
+    - US #20 — deterministic contract artifact timestamp (chore, minor)
+    - US #21 — SQLite/Postgres schema-drift guard in CI (chore, minor)
+    - US #22 — wire `subscription.asset_type` when oracle subs land, Slice 3 (task, minor)
+    - US #23 — revisit dead `deriveState`/`deriveEscrow` `seed` param (task, nit)
+  - **Deferred review findings** (milestone 2): US #24–#26 — from `packages/contracts/reviews/2026-11-21-txserver-slice2.md`:
+    - US #24 — wire `DiscoveryService` to the watcher `onChange` (derived-state cycle), Slice 3 (task, major)
+    - US #25 — distinguish `'closed'` from `'not connected'` on post-close calls (chore, nit)
+    - US #26 — expose watcher readiness / surface initial-connect failure (task, minor)
 
 ## Stretch (MVP, sequence after the demo path)
 
@@ -75,8 +84,11 @@ event and disclosed in the README and submission, per hackathon rules.
 - Service-fee tiers / per-sub fees — the fee is a fixed 1% with a per-period minimum (constants,
   see the contract spec); a per-sub or tiered fee would need a commitment field
 - Oracle-derived cent floor (the oracle contract uses a fixed 1000-sat floor), swap-then-settle
-  migrate, 2-of-3 migrate auth, service-unilateral config change, `pull` participant restriction
-  (see design.md § Migrate ordering — alternatives)
+  migrate, 2-of-3 migrate auth, service-unilateral **terms** change, `pull` participant restriction
+  (see design.md § Migrate ordering — alternatives). **Resolved (Nov 21):** the oracle-coupling
+  decision — most paths price at the current oracle, `cancel` and service `migrate` price at a stored
+  `lastRate`; migrate auth = `supporter + supportee` OR `service`; oracle key stored as
+  `oraclePkHash`. See design.md § Oracle coupling of `settle()`.
 - **Creation covenant (factory), strong version** — the MVP factory (if built) enforces the creation
   rules on-chain but does not recompute the sub address; the strong version embeds a copy of the sub
   script as a literal to verify `hash160(subScript(stateCategory))`, which must be kept in sync with

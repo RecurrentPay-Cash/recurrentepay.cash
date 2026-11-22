@@ -42,7 +42,7 @@ both were called "tokenCategory". Review notes live in `openspec/spec-ideas/` (g
 | **`reactivate` deliberately does not call `settle()`** | `settle()` pays `m·amount` with `m = min(n, floor(spendable/amount))`; when `spendable < amount`, `m = 0` and the supportee is paid **nothing** while the escrow stays locked. Reactivate's job is different — pay the whole escrow except the seed, waive the rest, stay on the grid. Forcing it through `settle()` either underpays (m = 0) or needs a second code path anyway. This is the **one** intentional break from the shared core: a deliberate divergence, not an oversight | Keep `settle()` (underpays partial periods); copy `settle()` with `m − 1` (underpays by one period, breaks at `m = 0`); floor `remaining ≥ amount·(1+mode)` (double-charges arrears) |
 | **`withdraw`** (supporter reclaims unearned) + **`reactivate`** (fresh start, same grid) | `withdraw`: supporter may take everything above what the supportee is still owed, minus the seed (`spendable − owedPreSettle`); earned periods protected by construction, seed retained. `reactivate`: allowed **only when paused** (`escrow < payable`), pays the supportee `escrow − seed` (the whole escrow bar the seed), advances `lastPeriodTime += n·periodOld` (grid-aligned — **waives arrears without drift**, unlike the old `= tx.time`), **promotes terms** so the fresh period is priced at `amountNext`, requires ≥ 1 fresh period funded. **The only function that forgives arrears** | No withdraw (supporter's over-funding locked until cancel); reactivate allowed anytime (fund 1 → wait 5 → reset → fund 1 escapes arrears); re-anchor `= tx.time` (drifts the grid) |
 | Service pkh **in commitment** | Confirmed retaining: flexibility (per-sub service, future multi-tenant), budget allows (~121/122 B ≤ 128) | Baked in bytecode (+20 B headroom, no mid-sub change) |
-| OraclePk mutable, effective next pull | Emergency migration (oracle fail/token crash); kill switch = cancel by any present party (supporter, supportee, or service). Malicious swap still requires supporter+supportee signatures | Immutable (no planned migration path) |
+| Oracle key mutable, effective next pull | Emergency migration (oracle fail/token crash); kill switch = cancel by any present party (supporter, supportee, or service), priced at `lastRate` (oracle-free). Stored as `oraclePkHash` (20 B) + pubkey as unlock arg; swapped by mutual **or service** `migrate` | Immutable (no planned migration path); full 33 B pubkey in commitment (126 B, only 2 B free) |
 | `fundsCategory` mutable via **`migrate` swap** (settle, then swap the unearned remainder) | A covenant output holds one category, so migrate converts in one tx: old-asset remainder + supporter's new asset in → new-asset escrow (≥ `carryOver` + seed) + supporter's old asset out. Preserves the obligation; mode-agnostic | `tokenNext` in commitment (fits only by baking service pkh + 4-byte amounts; moves branching into the per-period pull; 3 UTXOs during overlap); pending category (blows budget); mixed-asset holding |
 | **Mode A/B stay in one contract** | With the m-period model the only differences are the initial `lastPeriodTime` and `modeB` in `owedPreSettle` — one constructor value and a `+1`. Splitting would duplicate the whole state machine | Separate A/B contracts (duplication for a one-period offset) |
 | Receipt NFT: platform-minted snapshot, BCMR-parsable | PUSD staking-receipt pattern: wallets render commitment fields (Cashonize/Selene). Snapshot = no per-pull tx bloat. Commitment carries a **sub identifier** (the state-NFT category); live values (status, next payment, balance) are resolved by the app, never the NFT. The BCMR registry is updatable off-chain (names, icons, links) **without mutating any receipt** | Updating commitment per pull (+input/output every pull — rejected); per-sub categories (registry per sub) |
@@ -50,7 +50,7 @@ both were called "tokenCategory". Review notes live in `openspec/spec-ideas/` (g
 
 ## Contract State Model
 
-### Commitment layout (~121/122 bytes; limit 128 — raised May 2026, live mainnet+chipnet)
+### Commitment layout (token 121 B / oracle 113 B; limit 128 — raised May 2026, live mainnet+chipnet)
 
 | # | Field | Size | Update authority |
 |---|-------|------|-----------------|
@@ -63,7 +63,12 @@ both were called "tokenCategory". Review notes live in `openspec/spec-ideas/` (g
 | 7 | `periodNext` | 4 B | supporter + supportee (`modify`) + `migrate` |
 | 8 | `lastPeriodTime` | 4 B | **contract only** — `settle()` advances by `m·period`; `reactivate` advances by `n·period` (grid-aligned) |
 | 9 | `mode` | 1 B | immutable (A=0, B=1) |
-| 10 | `oraclePk` / `fundsCategory` | 33 B | mutual (oracle, next pull) / `migrate` (token, mid-period swap) |
+| 10 | `oraclePkHash` / `fundsCategory` | 20 B / 32 B | mutual or service (`migrate`) / `migrate` (token, mid-period swap) |
+| 11 | `lastRate` | 4 B | **oracle contract only** — written by oracle-priced settles; read by `cancel` and service `migrate` |
+
+**Token layout:** fields 1–10 = **121 B**. **Oracle layout:** fields 1–11 = **113 B** (field 10 is
+`oraclePkHash` = `hash160(oraclePk)`, 20 B, not the 33 B pubkey; + `lastRate`, 4 B).
+See § Oracle coupling of `settle()` for why the pubkey is stored as a hash.
 
 **Two different categories — do not conflate them.** `stateCategory` is a **constructor param** (the
 covenant's identity, = the creation txid). `fundsCategory` is **commitment field 10** (the payment
@@ -81,15 +86,30 @@ supportee already agreed to. Creation initializes `amountNext = amount`, `period
 category. `mode` and the initial `lastPeriodTime` are **not** constructor args; they live in the
 commitment (fields 9 and 8). `fundsCategory` is a commitment field, not a param.
 
-**Oracle contract:** `OracleSubscription(bytes32 stateCategory, …)` — also takes `stateCategory` for
-the same reasons (unique address, precise state lookup, batching). Its remaining params are
-**unresolved** and belong to the oracle-coupling decision (§ Oracle coupling of `settle()`); note
-that `oraclePk` is commitment field 10 and mutable via `migrate`, so it need not be a constructor
-arg. Do not finalize this signature before that decision.
+**Oracle contract:** `OracleSubscription(bytes32 stateCategory)` — also takes `stateCategory` for
+the same reasons (unique address, precise state lookup, batching). The oracle coupling is
+**resolved** (§ Oracle coupling of `settle()`): the oracle public key is **not** a constructor arg —
+it lives in the commitment as `oraclePkHash` (field 10, `hash160(oraclePk)`), mutable via `migrate`.
+So the oracle contract has the **same single-param signature** as the token contract; the two
+differ only in the commitment layout (oracle: fields 1–11, 113 B; token: fields 1–10, 121 B) and in
+the asset handling (oracle: sats + `checkDataSig`; token: fungible tokens).
+
+**Oracle public key storage.** The full 33-byte compressed `oraclePk` does **not** fit the budget
+with `lastRate` (33 + 4 = 126 B, only 2 B free), so the commitment stores `oraclePkHash`
+(`hash160`, 20 B) and the full pubkey is passed as an **unlock arg**, verified with
+`require(hash160(pubkey) == oraclePkHash)` before `checkDataSig`. This is the documented BCH
+long-running-oracle pattern (Riften Labs / Cauldron). It frees 13 B of per-UTXO weight and moves
+the pubkey to per-spend weight (noise beside the 64 B signature). Collision resistance is 2^80,
+but the oracle pubkey is the subscription's **own configured trust root**, not a counterparty-supplied
+value, so a second-preimage attack on it is outside the threat model (same reasoning as the p2sh20
+actor hashes). `migrate` therefore swaps a **hash**, and the oracle client maps hash → pubkey when
+fetching messages.
 
 **No fee parameters.** `SERVICE_FEE_PERCENT` and `MIN_FEE_PER_PERIOD` are contract constants
 (§ Architecture Decisions — service fee). BCH subs are a **single UTXO**, so nothing is co-created
-and there is no seed to hold.
+and there is no 1-unit token seed to hold. Instead the oracle contract retains a **`DUST` reserve**
+(a contract constant, 1000 sats) on the state output — the single-UTXO analogue of the seed, so the
+covenant always leaves a valid output behind; `spendable = balance − DUST`.
 
 **Why `stateCategory` is a param, not read at runtime.** It makes the covenant address unique per
 subscription (`address = f(stateCategory)`), which buys: a precise state-input lookup
@@ -197,8 +217,8 @@ written at **fixed output indices**; callers append their own outputs after them
 | `cancel` | boundary (`tx.time >= lastPeriodTime + period`) | refund `totalIn − paid` (seed + strays) → `supporterPkh` (tokens → supporter's token address); burn NFT |
 | `withdraw` | supporter presence | pay `spendable − owedPreSettle` → supporter (retaining `owedPreSettle − gross` for the supportee plus the seed); sweep strays; recreate |
 | `reactivate` | supporter presence + **paused** (`escrow < payable`, evaluated **before** any payment) + `newFunds ≥ amountNext` | **no `settle()`**: pay supportee `escrow − seed` (+ `amountNext` prepaid in mode A), advance `lastPeriodTime += n·periodOld` (waives arrears, **grid-aligned**), **promote terms**, route the fresh period at the new rate by mode; recreate |
-| `migrate` | supporter AND supportee presence | swap asset (old escrow + new asset in → new escrow ≥ `carryOver` + seed + old asset out); re-denominate `amount`/`amountNext`; recreate |
-| `modify` | supporter AND supportee presence | write `amountNext`/`periodNext`; oraclePk immediate. **No settle** (no payment, clock untouched) |
+| `migrate` | supporter AND supportee presence, **or service presence** (oracle contract) | token: swap asset (old escrow + new asset in → new escrow ≥ `carryOver` + seed + old asset out); re-denominate `amount`/`amountNext`; recreate. Oracle: swap `oraclePkHash` (mutual = oracle-priced; service = `lastRate`-priced) |
+| `modify` | supporter AND supportee presence | write `amountNext`/`periodNext`. **No settle** (no payment, clock untouched) |
 | `setPkh` | current holder presence | update own pkh; other two byte-match. **No settle** |
 | `fund` | none | top up the escrow (+ absorb strays). **No settle** (state unchanged) |
 
@@ -218,21 +238,89 @@ Notes:
   Funding only *some* arrears does not reactivate the sub — `settle()` advances by `m`, so it
   stays in arrears.
 
-### Oracle coupling of `settle()` — **DECISION REQUIRED before the oracle contract**
+### Oracle coupling of `settle()` — **RESOLVED (Nov 21)**
 
-`settle()` pays the supportee, so on the **oracle (BCH) contract** it needs a price. That means
-`cancel`, `withdraw` and `migrate` would all require an oracle message — which contradicts "cancel
-needs no oracle" and weakens the kill switch (dead oracle → cannot cancel).
+`settle()` pays the supportee, so on the **oracle (BCH) contract** it needs a price. Making *every*
+caller depend on a live feed would kill the kill switch (dead oracle → cannot cancel). The
+resolution: **most paths price at the current oracle; the exit and the recovery price at a stored
+rate.** No interpolation, no per-period oracle arrays.
 
-| Option | Effect | Trade-off |
+**Rate source per caller:**
+
+| Caller | Rate source | Rationale |
 |---|---|---|
-| **(a)** All callers require the oracle | One settlement path; no special cases | Dead oracle blocks cancel/withdraw; recovery = migrate to a new oracle |
-| **(b)** `cancel` gets a no-oracle path | Cancel always works; kill switch preserved | Cancelling forfeits unclaimed periods (documented); second code path |
-| **(c)** Escrow as fixed sats | Cancel pays the escrow without re-pricing | Diverges from USD-denominated semantics |
+| `pull` | oracle | the recurring payment; must be current |
+| `reactivate` | oracle | funds a **future** period — priced at today's rate, like `pull` (its arrears sweep `escrow − seed` is oracle-free, but the gate `newFunds ≥ amountNext` and the fresh period are not) |
+| mutual `migrate` | oracle | both parties re-agree at today's price |
+| `withdraw` | oracle | **not an exit** — reclaims over-funding; may wait for a live feed |
+| **`cancel`** | **`lastRate`** | exit must work with a dead oracle; any present party |
+| **service `migrate`** | **`lastRate`** | recovery must work with a dead oracle |
 
-**Lean: (a) + `migrate` may swap `oraclePk` without settling** (a real recovery route). The
-**token contract is unaffected** — no oracle, so `settle()` is pure arithmetic there. Resolve
-this before writing `oracle-subscription.cash`; the token contract can proceed now.
+**Principle:** the *future* is priced at today's rate (`pull`, `reactivate`, mutual `migrate`,
+`withdraw`); the *exit* (`cancel`) and the *recovery* (service `migrate`) use the last rate the
+parties actually transacted at.
+
+**Dead-oracle matrix:** `pull`, `reactivate`, mutual `migrate`, `withdraw` are **blocked**;
+`cancel` and service `migrate` **work** (`lastRate`). A supporter blocked from `withdraw` is not
+stuck — `cancel` refunds everything (seed + strays) to them at the boundary, and `withdraw`
+returns once the service migrates.
+
+**Migrate auth:** `supporter + supportee` **or** `service`. Both parties present → mutual path,
+oracle-priced. Only the service present → recovery path, `lastRate`-priced, **swaps the oracle**.
+The service may not settle-then-swap on the oracle path unilaterally.
+
+**`lastRate` lifecycle:** initialized at creation (the creation tx carries the first oracle
+message, so a service cancel before the first `pull` still works); **written by every oracle-priced
+settle** (`pull`, `reactivate`, mutual `migrate`, `withdraw`); **read, never written** by `cancel`
+and service `migrate`. Unit: the raw 4-byte little-endian `price` field of the GP message —
+**cents per BCH** (`$500/BCH → 50000`). Lossless, no rescaling; max ~$42.9M/BCH.
+
+**Oracle message (oracles.cash / General Protocols), 16 bytes, uint32 LE, Schnorr-signed (64 B):**
+
+| Offset | Field | Size | Notes |
+|---|---|---|---|
+| 0–3 | `messageTimestamp` | 4 B | unix seconds — signed, so freshness is checkable |
+| 4–7 | `messageSequence` | 4 B | oracle's own counter |
+| 8–11 | `contentSequence` | 4 B | price sequence; **> 0** (≤ 0 = metadata, reject) |
+| 12–15 | `price` | 4 B | **cents/BCH** |
+
+`gross_sats = m · amount_cents · 1e8 / price_cents − fee`. The token contract is **unaffected** —
+no oracle, so `settle()` is pure arithmetic there.
+
+#### Freshness bounds — `max(periodStart, now − FRESHNESS) ≤ messageTimestamp ≤ now`
+
+The verify helper SHALL enforce:
+
+- `require(messageTimestamp <= tx.locktime)` — reject a future-dated message;
+- `require(messageTimestamp >= lastPeriodTime + n·period)` — the price is from the **current
+  period** (the period being settled);
+- `require(tx.locktime − messageTimestamp <= FRESHNESS)` — not stale; **caps rate-selection**;
+- `require(contentSequence > 0)` — reject metadata messages.
+
+The effective selection window is `[max(periodStart, tx.locktime − FRESHNESS), tx.locktime]`, so
+the submitter's rate-choice power (recall `pull` is permissionless) is
+`min(timeIntoPeriod, FRESHNESS) ≤ min(period, FRESHNESS)` — **never more than `FRESHNESS`,
+regardless of period length.** `FRESHNESS = 1h` absolute: long periods (daily/weekly) are capped
+by freshness; short periods (half-hour) self-tighten (the period bound dominates) and freshness
+never binds. One constant, scale-independent. Operational constraint: the period must comfortably
+exceed the oracle publication cadence (~1 min); half-hour satisfies it ~30×.
+
+> A wall-clock staleness bound *is* expressible here — the timestamp is inside the **signed
+> message**, not read from tx time. (The "staleness isn't enforceable in BCH script" claim applies
+> to CLTV/tx-time, not to signed payloads.)
+
+**Bounds checked only by oracle-priced paths** (`pull`, `reactivate`, mutual `migrate`,
+`withdraw`); `cancel` and service `migrate` carry no message and no bound.
+
+**Accepted exposure — cancel/pull rate divergence:** `cancel` prices at `lastRate` while `pull`
+prices at the oracle, so at a boundary whoever acts picks the better rate (bounded by the price
+move since the last pull — ≤ one period for an active sub). Documented next to the existing
+cancel/pull boundary-race note.
+
+**Trust assumption (explicit):** service-unilateral `migrate` lets the service point future pulls
+at an oracle it controls. The supportee's protection is `cancel` — which, under a dead oracle, is
+`lastRate`-priced and open to any present party, so the circularity is broken. Bounded by the
+escrow; platform reputation is the real backstop.
 
 ### Token sub = two UTXOs
 
@@ -245,9 +333,11 @@ input by category and the escrow by that comparison — no fixed input index is 
 ordering stays free for the (permissionless) tx builder.
 
 **BCH (oracle) subs are a single UTXO** — the state NFT and the sats live in the same output, so
-there is no second UTXO to co-create and no seed to hold. The single-UTXO requirement replaces
-both: the balance is that input's value, never a transaction-wide sum, which is the same
-balance-discipline the token contract gets from escrow identity.
+there is no second UTXO to co-create and no 1-unit token seed to hold. The single-UTXO requirement
+replaces both: the balance is that input's value, never a transaction-wide sum, which is the same
+balance-discipline the token contract gets from escrow identity. The covenant retains a **`DUST`
+reserve** (contract constant, 1000 sats) on the state output — the single-UTXO analogue of the seed,
+so the covenant always leaves a valid output behind; `spendable = balance − DUST`.
 
 ### Settlement semantics (m-period catch-up)
 
@@ -280,7 +370,7 @@ Paused ⟺ `escrow < payable`. No state byte — derived on-chain and off-chain.
 | `reactivate` | supporter | **Only when paused**: **no `settle()`** — pay the supportee `escrow − seed` (+ `amountNext` prepaid in mode A), advance `lastPeriodTime += n·periodOld` (waives the remaining arrears **without drifting off the grid**), **promote terms** so the fresh period runs at the new rate, require ≥ 1 fresh period funded (`newFunds ≥ amountNext`) → the sub stays on its original grid |
 
 Buffer warning at ~105–110% of the next requirement (txserver config, not contract).
-Cancel's oracle requirement is unresolved — see § Oracle coupling of `settle()`.
+Cancel prices at `lastRate` (oracle contract) — see § Oracle coupling of `settle()`.
 
 ### Migrate ordering — alternatives
 
@@ -296,7 +386,8 @@ safeguard, since the token contract has no oracle and cannot verify an exchange 
 | **Participant-restricted `pull`** (proposed to stop a third party pulling between agreement and migrate) | Only needed if migrate ran *before* settle. With settle-then-swap a third-party pull just settles normally in the old asset — no window to exploit, so `pull` stays permissionless |
 
 Oracle-specific disagreements (participant-restricted pull, price-manipulation timing,
-migrate-as-oracle-kill-switch) belong to the **oracle-coupling decision**, not the token contract.
+migrate-as-oracle-kill-switch) are resolved in the **oracle-coupling decision** (§ Oracle coupling
+of `settle()`), not the token contract.
 
 ## Security Notes
 
@@ -307,9 +398,10 @@ migrate-as-oracle-kill-switch) belong to the **oracle-coupling decision**, not t
   amounts, not contract semantics. XO templates (Pattern B) = post-MVP. Mitigation: if
   receipts reach BCMR display, commitment fields let wallets show *some* semantics.
 - **Prices are trust-1-of-1** (oracles.cash General Protocols). Malicious feed distorts one
-  period's conversion; cannot steal (destinations pkh-enforced). The cancel kill switch (any
-  present party — supporter, supportee, or service) is subject to the oracle-coupling decision
-  (see § Oracle coupling of `settle()`).
+  period's conversion; cannot steal (destinations pkh-enforced). The `pull`/`reactivate`/mutual-
+  `migrate`/`withdraw` oracle path is bounded by the freshness window (§ Oracle coupling of
+  `settle()`); the **cancel kill switch** (any present party — supporter, supportee, or service)
+  is oracle-free, pricing at `lastRate`. See § Oracle coupling of `settle()`.
 - **Escrow identity defeats the false-funding fraud** — the covenant's escrow is the funds UTXO
   **co-created with the state NFT** (same `outpointTransactionHash`), and the settlement balance is
   the **escrow only**, never `totalIn`. The attack has two halves, and each check kills one:
@@ -340,10 +432,12 @@ migrate-as-oracle-kill-switch) belong to the **oracle-coupling decision**, not t
 - **Stranded funds and foreign tokens are mitigable, not fraud vectors** — a stray funds UTXO is
   never counted as escrow (so it can never fake funding), but it *is* sweepable: `cancel` and
   `withdraw` refund it to the supporter, `fund` absorbs it into the escrow. A mis-sent token of
-  another category is similarly cleaned up to the supporter by any function (with the
-  state-category check ordered first, so the state NFT can never be routed out). Residual: funds
-  that never pass through a covenant tx are lost — hence the app warning and the txserver
-  consolidation path.
+  another category (fungible **or** NFT) is similarly cleaned up to the supporter by any function
+  (with the state-category check ordered first, so the state NFT can never be routed out — it is the
+  NFT being burned, so nothing is lost). The sweep is a **single transaction** the builder controls:
+  the covenant sees only its inputs and cannot require that strays be included. Residual: funds that
+  never pass through a covenant tx are lost — hence the txserver's include-all-strays cancel policy
+  (it watches the covenant address and sweeps whatever arrives, from any source).
 - **Migrate fairness is consent-based** — the token contract has no oracle, so it cannot verify
   the exchange rate of a re-denomination. The supportee's presence is the safeguard; the contract
   only enforces that the new escrow holds ≥ `carryOver` + seed. Settle-then-swap is the chosen order
@@ -393,20 +487,43 @@ Post-MVP on-chain options are recorded in `openspec/spec-ideas/cancel-scheduling
   confirmation. Smoother UX and the BCH norm; double-spend proofs are a post-MVP hardening step.
 - Cycle: detect due pull → (oracle subs) fetch oracle message → build pull tx → broadcast.
 - Postgres: subscriptions (derived state, next-payment cache, notification log).
-- Notifications: T−24h/in-buffer warning; pull success; pull fail (underfunded); config-change
-  to all parties; created/canceled. MVP in-dapp + webhook; email/Telegram = stretch.
+- Notifications: T−24h/in-buffer warning; pull success (periods settled); pull failure (underfunded,
+  oracle-degraded); **fund success**; **withdraw success**; **reactivate success** (waived periods,
+  fee); config-change to all parties; created/canceled; **auto-cancel warning**; **stray-value
+  notice**. MVP in-dapp + signed webhook (retry/backoff + idempotency); email/Telegram = stretch.
+  Persisted to the notification log before delivery.
+- **Platform authorization:** the txserver holds the platform **service key** (`servicePkh`) and
+  supplies a service-address presence input for every transaction it authorizes (auto-cancel,
+  scheduled cancel). Disclosed as the kill switch — the platform can unilaterally cancel a sub.
 - Re-reads NFT commitment each cycle → `modify`d terms propagate to the next pull automatically.
 - **Content gating is balance-based:** gate on `escrow ≥ payable`, not on `lastPeriodTime + period`
   — with catch-up, the clock is the last *settled* boundary, not the last *earned* one. Same
   computation the pull performs. **The txserver MUST derive `escrow` the same way the contract
   does** (co-created input, seed excluded) — if it sums all funds-category UTXOs, the
   false-funding fraud comes back through the content gate.
-- **Consolidation:** a periodic sweep that folds stray funds UTXOs (and foreign tokens) into the
-  covenant via `fund`/`withdraw`/`cancel`, so mis-sent value is not lost and cancel does not
-  strand it.
+- **Stray-value sweep is single-transaction:** the covenant is blind to the UTXO set, so the sweep
+  happens only if the tx builder includes the stray inputs. `cancel`/`withdraw` sweep same-category
+  strays and foreign tokens to the supporter; `fund` absorbs same-category strays into the escrow.
+  The txserver **includes every stray UTXO when it builds a cancel**, so no value is stranded by the
+  NFT burn — a builder-side policy, not a contract rule. The txserver watches the covenant address,
+  so it handles strays regardless of source. Residual footgun: a stray can still be stranded if the
+  server is down when the cancel fires.
 - **Genesis validation on discovery:** verify the genesis tx (one `mutable` state NFT, no `minting`
   NFT of the category, escrow ≥ `amount + seed`) before tracking a sub. Stays even after the factory
   ships — the factory's guarantee is per-path (a creator can bypass it).
+- **DB schema:** `subscription`, `pull`, `notification`, `webhook_endpoint`, `auto_cancel_policy`,
+  `scheduled_cancel`, `oracle_message`, plus the off-chain entities `account`, `channel`, `plan`,
+  `subscription_link`, `mutual_consent_proposal` — derived values are caches recomputed each cycle;
+  off-chain entities are metadata (see off-chain-data spec).
+- **Off-chain platform layer:** the txserver owns channel/plan CRUD (soft-delete only), the plan data
+  API, the plan → subscription link, `floor(escrow / amount)` future-periods, basic filtering, and
+  the **mutual-consent relay** for `modify`/`migrate`. The relay stores a proposal, notifies the
+  counterparty, and **rebuilds the tx at signing time** (never holds raw bytes — same rule as the
+  scheduled cancel); the initiator pays the fee, proposals expire (24h) and are revocable.
+- **nLockTime = current unix time** on every tx (the contract binds `tx.locktime`); **0-conf state is
+  provisional** — reorgs trigger re-derivation and notification reconciliation.
+- **API authenticated:** state-mutating and subscription-listing calls require proof of a party pkh;
+  reads are scoped to the caller.
 
 ## Web App
 
@@ -448,7 +565,9 @@ address before broadcast. The shared package owns the builder (§ 7.6 in tasks.m
   two-tx flow broadcasts `P` before `C`; `amount + seed`; co-creation holds at birth.
 - **Factory (stretch):** enforces one `mutable` NFT, no `minting`, escrow ≥ `amount + seed`,
   same-script outputs, supporter presence; rejects a bypassed creation only off-chain.
-- Mock oracle (PriceOracle helper, HodlVault example pattern); stale/wrong-key rejection.
+- Mock oracle (GP 16-byte message helper, HodlVault example pattern); stale/future/wrong-period/
+  metadata/wrong-key rejection; `lastRate` init + update; rate-source matrix per caller; dead-oracle
+  matrix (only `cancel` + service `migrate` succeed).
 - Script actor (2-of-2 multisig) test as stretch — validates presence-always generalization.
 - Chipnet integration: end-to-end create → pull → cancel with real Fulcrum.
 - Txserver: unit tests on cycle logic with mocked provider; integration on chipnet.
