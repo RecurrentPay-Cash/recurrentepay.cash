@@ -11,20 +11,8 @@ import LinkifiedText from "@/components/linkified-text";
 import SubscriptionCard from "@/components/subscription-card";
 import PlanBenefits from "@/components/plan-benefits";
 import SubscribeDialogButton from "@/components/subscribe-dialog-button";
-import type { PlanSummary } from "@/components/subscribe-wizard";
-import { getChannel, type ChannelPlan } from "@/lib/channels";
-
-function toSummary(plan: ChannelPlan): PlanSummary {
-  return {
-    title: plan.title,
-    description: plan.description,
-    amountMinor: plan.amountMinor,
-    unit: plan.unit,
-    period: { value: plan.periodValue, unit: plan.periodUnit },
-    mode: plan.mode,
-    settlementNote: plan.settlementNote,
-  };
-}
+import { toPlanSummary } from "@/lib/plan-summary";
+import { loadChannel } from "@/lib/server/channel-data";
 
 export default async function ChannelPage({
   params,
@@ -35,7 +23,7 @@ export default async function ChannelPage({
 }) {
   const { id } = await params;
   const sp = await searchParams;
-  const channel = getChannel(id);
+  const channel = await loadChannel(id);
   if (!channel) notFound();
 
   // Demo switch; the real app derives this from the txserver.
@@ -174,7 +162,7 @@ export default async function ChannelPage({
                     plan={plan}
                     action={
                       <SubscribeDialogButton
-                        plan={toSummary(plan)}
+                        plan={toPlanSummary(channel, plan)}
                         label="Subscribe"
                       />
                     }

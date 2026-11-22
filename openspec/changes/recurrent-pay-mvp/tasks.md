@@ -397,9 +397,10 @@ Pre-work disclosure: contracts+contract-tests are the ONLY items done before Nov
   shared creation builder (carrier → category → address → creation), funding tx build + sign
   — **Wired to the shared builder:** `lib/creation-flow.ts` (`buildCarrier → wallet sign → derive
   category → buildCreation → wallet sign/broadcast → discover → link`) and `SubscribeWizard` calls
-  it. Remaining: the plan data must carry `fundsCategory` / `supporteePkh` / `servicePkh`
-  (channel/plan API), and the wallet UTXO source (`/wallet/utxos`, handoff §3) must land. Oracle
-  creation is still pending in the builder.
+  it. Channel/plan pages now load from the public txserver read (`GET /offchain/channels/:id`),
+  mapped to `PlanSummary` with `fundsCategory` / `supporteePkh` / `servicePkh`. Remaining: the
+  wallet UTXO source (`/wallet/utxos`, handoff §3 — now implemented on the txserver branch) must be
+  merged, and oracle creation is still pending in the builder.
 - [x] 9.4 Dashboard: sub cards (status, next payment, escrow), role-aware actions; **paused cards** —
   supporter sees "reactivate to resume" (no top-up), supportee sees "paused for X periods — awaiting
   reactivation" + auto-cancel/cancel links

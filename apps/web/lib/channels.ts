@@ -19,6 +19,10 @@ export interface ChannelPlan {
   mode: "A" | "B";
   visible: boolean;
   settlementNote?: string;
+  /** Token category of the plan's asset (token subs only). */
+  fundsCategory?: string;
+  /** The txserver plan id (for the plan → sub link). */
+  txPlanId?: number;
 }
 
 export interface Channel {
@@ -29,6 +33,10 @@ export interface Channel {
   plans: ChannelPlan[];
   /** Members-only messages, keyed by plan id. */
   messages: Record<string, ChannelMessage[]>;
+  /** The channel's payout pkh (derived from `payoutAddress`). */
+  supporteePkh?: string;
+  /** The platform service pkh (from web config). */
+  servicePkh?: string;
 }
 
 const ORACLE_NOTE = "Settled in BCH via oracle";

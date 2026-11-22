@@ -5,8 +5,8 @@ import Navbar from "@/components/navbar";
 import ChannelHeader from "@/components/channel-header";
 import PlanBenefits from "@/components/plan-benefits";
 import SubscribeWizard from "@/components/subscribe-wizard";
-import type { PlanSummary } from "@/components/subscribe-wizard";
-import { getChannel } from "@/lib/channels";
+import { toPlanSummary } from "@/lib/plan-summary";
+import { loadChannel } from "@/lib/server/channel-data";
 
 export default async function PlanLinkPage({
   params,
@@ -14,7 +14,7 @@ export default async function PlanLinkPage({
   params: Promise<{ id: string; planId: string }>;
 }) {
   const { id, planId } = await params;
-  const channel = getChannel(id);
+  const channel = await loadChannel(id);
   if (!channel) notFound();
 
   const plan = channel.plans.find((item) => item.id === planId && item.visible);
@@ -39,15 +39,7 @@ export default async function PlanLinkPage({
     );
   }
 
-  const summary: PlanSummary = {
-    title: plan.title,
-    description: plan.description,
-    amountMinor: plan.amountMinor,
-    unit: plan.unit,
-    period: { value: plan.periodValue, unit: plan.periodUnit },
-    mode: plan.mode,
-    settlementNote: plan.settlementNote,
-  };
+  const summary = toPlanSummary(channel, plan);
 
   return (
     <>
