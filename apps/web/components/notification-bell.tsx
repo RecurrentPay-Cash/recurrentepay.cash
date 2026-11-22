@@ -1,11 +1,26 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Bell } from "lucide-react";
+import { useWallet } from "./wallet-provider";
+import { useNotifications } from "@/lib/use-subscriptions";
+import { countUnread, loadReadIds, READ_CHANGED_EVENT } from "@/lib/notification-read";
 
 export default function NotificationBell() {
-  // Mock unread count; wire to the txserver notifications endpoint later.
-  const unread = 3;
+  const wallet = useWallet();
+  const { data } = useNotifications();
+  const [read, setRead] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    setRead(loadReadIds());
+    const onChange = () => setRead(loadReadIds());
+    window.addEventListener(READ_CHANGED_EVENT, onChange);
+    return () => window.removeEventListener(READ_CHANGED_EVENT, onChange);
+  }, []);
+
+  const unread =
+    wallet.session === null || data === null ? 0 : countUnread(data, read);
 
   return (
     <Link

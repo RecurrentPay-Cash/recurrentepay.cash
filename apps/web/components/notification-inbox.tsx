@@ -1,112 +1,111 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, Bell, CheckCircle2 } from "lucide-react";
 import Button from "./ui/button";
 import EmptyState from "./ui/empty-state";
+import Card from "./ui/card";
+import ConnectionBanner from "./connection-banner";
 import { cn } from "@/lib/cn";
+import { useWallet } from "./wallet-provider";
+import { useNotifications } from "@/lib/use-subscriptions";
+import { toNotice, type NoticeKind } from "@/lib/notifications";
+import {
+  countUnread,
+  loadReadIds,
+  saveReadIds,
+} from "@/lib/notification-read";
 
-type Kind = "success" | "warning" | "info";
-
-interface InboxItem {
-  id: string;
-  kind: Kind;
-  title: string;
-  detail?: string;
-  time: string;
-  href?: string;
-  read: boolean;
-}
-
-const INITIAL: InboxItem[] = [
-  {
-    id: "n1",
-    kind: "warning",
-    title: "Pull failed — Pro plan is paused",
-    detail:
-      "The escrow was short by 0.00015 BCH. The next pull retries automatically; reactivate to resume.",
-    time: "2h ago",
-    href: "/subscriptions/sub_9f?role=supporter&status=paused",
-    read: false,
-  },
-  {
-    id: "n2",
-    kind: "success",
-    title: "Pull succeeded — 10.00 USD",
-    detail: "Paid to Alice's Studio, automatically.",
-    time: "Mar 1",
-    href: "/subscriptions/sub_9f?role=supporter",
-    read: false,
-  },
-  {
-    id: "n3",
-    kind: "warning",
-    title: "Auto-cancel warning — Weekly newsletter",
-    detail:
-      "Paused for 2 inactive periods. The channel auto-cancel policy fires after 3.",
-    time: "1d ago",
-    href: "/subscriptions/sub_9f?role=supporter&status=paused",
-    read: false,
-  },
-  {
-    id: "n4",
-    kind: "info",
-    title: "Terms change proposal",
-    detail: "Alice proposed 10.00 → 15.00 USD / 30 days. Review the diff.",
-    time: "2d ago",
-    href: "/demo?tab=consent",
-    read: true,
-  },
-  {
-    id: "n5",
-    kind: "info",
-    title: "Cancel scheduled",
-    detail: "Pro plan cancels at Mar 3, 2026 (in 12 days). You can revoke it.",
-    time: "3d ago",
-    href: "/subscriptions/sub_9f?role=supporter",
-    read: true,
-  },
-  {
-    id: "n6",
-    kind: "info",
-    title: "Subscription created",
-    detail: "State NFT minted and the escrow was co-created.",
-    time: "Jan 1",
-    read: true,
-  },
-];
-
-const icons: Record<Kind, typeof Bell> = {
+const icons: Record<NoticeKind, typeof Bell> = {
   success: CheckCircle2,
   warning: AlertTriangle,
   info: Bell,
 };
 
-const colors: Record<Kind, string> = {
+const colors: Record<NoticeKind, string> = {
   success: "text-green-800 dark:text-green-300",
   warning: "text-[#8a5a00] dark:text-[#f5c66b]",
   info: "text-cyan-700 dark:text-cyan-200",
 };
 
 export default function NotificationInbox() {
-  const [items, setItems] = useState<InboxItem[]>(INITIAL);
+  const wallet = useWallet();
+  const { data, loading, error, refetch } = useNotifications();
+  const [read, setRead] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState<"all" | "unread">("all");
 
-  const unread = items.filter((item) => !item.read).length;
+  useEffect(() => {
+    setRead(loadReadIds());
+  }, []);
+
+  const items = useMemo(
+    () =>
+      (data ?? []).map((notification) => {
+        const notice = toNotice(notification);
+        return {
+          ...notice,
+          href: `/subscriptions/${notice.subscriptionId}`,
+          read: read.has(notice.id),
+        };
+      }),
+    [data, read],
+  );
+
+  const unread = countUnread(items, read);
   const visible =
     filter === "unread" ? items.filter((item) => !item.read) : items;
 
+  function persist(next: Set<string>) {
+    setRead(next);
+    saveReadIds(next);
+  }
+
   function toggleRead(id: string) {
-    setItems((prev) =>
-      prev.map((item) =>
-        item.id === id ? { ...item, read: !item.read } : item,
-      ),
-    );
+    const next = new Set(read);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    persist(next);
   }
 
   function markAllRead() {
-    setItems((prev) => prev.map((item) => ({ ...item, read: true })));
+    const next = new Set(read);
+    for (const item of items) next.add(item.id);
+    persist(next);
+  }
+
+  if (!wallet.connected) {
+    return (
+      <EmptyState
+        icon={<Bell className="h-8 w-8" />}
+        title="Connect a wallet"
+        description="Notifications are scoped to your wallet. Connect and sign in to see them."
+      />
+    );
+  }
+
+  if (wallet.session === null) {
+    return (
+      <Card className="space-y-3 p-6">
+        <h2 className="text-title text-ink">Sign in required</h2>
+        <p className="text-body-sm text-ink-muted">
+          {wallet.authError ?? "Sign the challenge to load your notifications."}
+        </p>
+        <Button onClick={() => void wallet.authenticate()}>Sign in</Button>
+      </Card>
+    );
+  }
+
+  if (loading) {
+    return (
+      <p className="text-body-sm text-ink-muted" role="status">
+        Loading notifications…
+      </p>
+    );
+  }
+
+  if (error) {
+    return <ConnectionBanner onRetry={() => void refetch()} />;
   }
 
   return (
@@ -165,17 +164,12 @@ export default function NotificationInbox() {
                 key={item.id}
                 className={cn(
                   "rounded-xl border bg-paper p-4",
-                  item.read
-                    ? "border-border"
-                    : "border-cyan-500/40",
+                  item.read ? "border-border" : "border-cyan-500/40",
                 )}
               >
                 <div className="flex gap-3">
                   <Icon
-                    className={cn(
-                      "mt-0.5 h-5 w-5 shrink-0",
-                      colors[item.kind],
-                    )}
+                    className={cn("mt-0.5 h-5 w-5 shrink-0", colors[item.kind])}
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -192,14 +186,12 @@ export default function NotificationInbox() {
                       </p>
                     )}
                     <div className="mt-2 flex gap-3 text-body-sm">
-                      {item.href && (
-                        <Link
-                          href={item.href}
-                          className="text-link hover:underline"
-                        >
-                          View
-                        </Link>
-                      )}
+                      <Link
+                        href={item.href}
+                        className="text-link hover:underline"
+                      >
+                        View
+                      </Link>
                       <button
                         type="button"
                         onClick={() => toggleRead(item.id)}

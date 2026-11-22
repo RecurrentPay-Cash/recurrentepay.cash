@@ -308,3 +308,50 @@ The web polls (`GET /notifications`) on focus + a short interval; no websocket i
 4. Public channel read (§4) — unblocks channel/plan pages.
 5. `sourceOutputs` on prepare (§5) + token routes in `develop` (§6).
 6. Plan `unit` (§7) and notification read-state (§8).
+
+---
+
+## 12. SubscriptionView: include plan/channel context (P1)
+
+The dashboard and detail currently render `"Oracle plan · 9f2a…"` because the
+subscription view carries no plan title. The `subscription_link` row already
+joins channel/plan; expose it on the view:
+
+```jsonc
+{
+  "channelId": 2,
+  "planId": 5,
+  "planTitle": "Pro plan",
+  "benefits": ["...", "..."]
+}
+```
+
+`channelId`/`planId` also let the web match a subscription to the channel page and
+the gated-content plan without a separate query. All optional (a scratch sub has
+no link).
+
+## 13. Pull history endpoint (P1)
+
+`GET /subscriptions/:id` returns `history` = **notification** rows, not pulls. The
+spec's "Payment history" needs the `pull` table:
+
+```
+GET /subscriptions/:id/pulls
+→ [ { id, txid, periodsSettled, gross, fee, broadcastAt, status } ]
+```
+
+Until it exists the web derives pull entries from `pull_success` notifications
+(approximate: no fee/periods breakdown).
+
+## 14. Auto-cancel policy is channel-level (P1/P2)
+
+The web UI presents auto-cancel as a **channel setting** (spec § Supportee policy),
+but the API stores it per subscription (`subscription_id`). To wire the UI either:
+
+- add `GET/PUT /offchain/channel/auto-cancel` (channel-level, applies to all the
+  creator's subs), or
+- return the effective policy per subscription and let the web aggregate.
+
+The current per-sub `POST /subscriptions/:id/auto-cancel-policy` stays for
+override/testing.
+

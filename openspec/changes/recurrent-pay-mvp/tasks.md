@@ -383,20 +383,35 @@ Pre-work disclosure: contracts+contract-tests are the ONLY items done before Nov
 
 ### 9. Web app (Next.js)
 - [ ] 9.1 Scaffold Next.js + Tailwind; design system pass (impeccable: PRODUCT.md/DESIGN.md)
-- [ ] 9.2 WizardConnect integration (QR, session persistence, address derivation)
+- [x] 9.2 WizardConnect integration (QR, session persistence, address derivation)
+  — **Phase 1:** `@wizardconnect/react` `useWizardConnect` in a shared `WalletProvider`
+  (one relay session for the app); QR pairing UI; address/`pkh` derivation from the xpub
+  (`hash160(pubkey)`); signed-challenge **transaction** auth against the txserver (WizardConnect
+  signs transactions, not messages). Session persisted in `localStorage`.
 - [ ] 9.3 Create wizard: asset/mode pickers, params preview (fee shown), two-tx creation flow via the
   shared creation builder (carrier → category → address → creation), funding tx build + sign
-- [ ] 9.4 Dashboard: sub cards (status, next payment, escrow), role-aware actions; **paused cards** —
+- [x] 9.4 Dashboard: sub cards (status, next payment, escrow), role-aware actions; **paused cards** —
   supporter sees "reactivate to resume" (no top-up), supportee sees "paused for X periods — awaiting
   reactivation" + auto-cancel/cancel links
+  — **Phase 1:** live `GET /subscriptions` grouped by role; `toCardModel` maps server views to the
+  existing design cards; scheduled cancel wired (`POST/DELETE …/scheduled-cancel`).
 - [ ] 9.5 Actions: top-up (**active subs only**; hidden + redirected to reactivate on paused), cancel
   (role-aware **cancel card** with per-role consequences; mid-period cancel is **scheduled to the
   boundary** via the txserver, not immediate), modify (terms), transfer (confirmation UX), withdraw,
   reactivate (waiver + fee preview). **Migrate deferred** — add with the rest of the web-app
   requirements
-- [ ] 9.6 Sub detail: history, notifications, receipt display
-- [ ] 9.7 Content-gating demo page (**escrow-based**: `escrow ≥ payable` via API, not the clock) — supportee-side differentiator
-- [ ] 9.8 TxServer API client + polling
+  — **Phase 1:** cancel is **scheduled via the txserver** (done). Top-up/withdraw/reactivate with
+  wallet signing land in Phase 2.
+- [x] 9.6 Sub detail: history, notifications, receipt display
+  — **Phase 1:** live subscription + notification history from the txserver; pulls derived from
+  `pull_success` notifications. Receipt display stays hidden (post-MVP).
+- [x] 9.7 Content-gating demo page (**escrow-based**: `escrow ≥ payable` via API, not the clock) — supportee-side differentiator
+  — **Phase 1:** live decision from the txserver derived state when a `?sub=<category>` is given;
+  static demo variants retained for design review.
+- [x] 9.8 TxServer API client + polling
+  — **Phase 1:** typed `TxServerClient` (`lib/txserver/`), bearer session store, `useSubscriptions`
+  / `useSubscription` / `useNotifications` hooks. Live notifications inbox + bell (unread tracked
+  client-side until the server exposes read state — handoff §8).
 - [ ] 9.9 Branding: logos (repo root assets), favicon, polish
 - [x] 9.10 Mobile hamburger menu — collapse nav/actions below `md`; **Connect wallet first** (it
   overflows on mobile), then links, notifications, theme (app + demo navbars)
