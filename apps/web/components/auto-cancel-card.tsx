@@ -13,13 +13,30 @@ import { cn } from "@/lib/cn";
 export default function AutoCancelCard({
   defaultOn = false,
   threshold = 3,
+  graceSeconds = 0,
+  onSave,
 }: {
   defaultOn?: boolean;
   threshold?: number;
+  graceSeconds?: number;
+  /** Persist the policy (channel-level). When omitted the card is local-only. */
+  onSave?: (policy: {
+    thresholdPeriods: number;
+    graceSeconds: number;
+    enabled: boolean;
+  }) => Promise<void> | void;
 }) {
   const [on, setOn] = useState(defaultOn);
   const [editing, setEditing] = useState(false);
   const [periods, setPeriods] = useState(threshold);
+
+  function save(next: { enabled?: boolean; thresholdPeriods?: number }) {
+    void onSave?.({
+      thresholdPeriods: next.thresholdPeriods ?? periods,
+      graceSeconds,
+      enabled: next.enabled ?? on,
+    });
+  }
 
   return (
     <Card className="p-5">
@@ -61,7 +78,11 @@ export default function AutoCancelCard({
           role="switch"
           aria-checked={on}
           aria-label="Auto-cancel"
-          onClick={() => setOn(!on)}
+          onClick={() => {
+            const next = !on;
+            setOn(next);
+            save({ enabled: next });
+          }}
           className={cn(
             "inline-flex h-6 w-11 shrink-0 items-center rounded-pill transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus",
             on ? "bg-cyan-500" : "bg-border",
@@ -105,7 +126,13 @@ export default function AutoCancelCard({
             <span className="text-body-sm text-ink-muted">
               inactive periods
             </span>
-            <Button size="sm" onClick={() => setEditing(false)}>
+            <Button
+              size="sm"
+              onClick={() => {
+                setEditing(false);
+                save({ thresholdPeriods: periods });
+              }}
+            >
               Save
             </Button>
           </>

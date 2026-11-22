@@ -12,6 +12,7 @@
 import type {
   AutoCancelPolicyInput,
   ChallengeTransaction,
+  ChannelAutoCancelPolicy,
   ChannelSummary,
   ChannelUpsertInput,
   ChannelView,
@@ -244,6 +245,36 @@ export class TxServerClient {
 
   async listNotifications(): Promise<NotificationView[]> {
     return this.request<NotificationView[]>("/notifications");
+  }
+
+  /** Mark one notification read for the caller (idempotent). */
+  async markNotificationRead(id: number | string): Promise<NotificationView> {
+    return this.request<NotificationView>(
+      `/notifications/${encodeURIComponent(String(id))}/read`,
+      { method: "POST", json: {} },
+    );
+  }
+
+  /** Mark every notification the caller can see read (idempotent). */
+  async markAllNotificationsRead(): Promise<{ marked: number }> {
+    return this.request<{ marked: number }>("/notifications/read-all", {
+      method: "POST",
+      json: {},
+    });
+  }
+
+  /** The caller's effective channel-level auto-cancel policy (owner-scoped). */
+  async channelAutoCancelPolicy(): Promise<ChannelAutoCancelPolicy> {
+    return this.request<ChannelAutoCancelPolicy>("/offchain/channel/auto-cancel");
+  }
+
+  async setChannelAutoCancelPolicy(
+    body: ChannelAutoCancelPolicy,
+  ): Promise<ChannelAutoCancelPolicy> {
+    return this.request<ChannelAutoCancelPolicy>("/offchain/channel/auto-cancel", {
+      method: "PUT",
+      json: body,
+    });
   }
 
   async subscriptionNotifications(stateCategory: string): Promise<NotificationView[]> {

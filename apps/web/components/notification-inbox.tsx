@@ -12,10 +12,11 @@ import { useWallet } from "./wallet-provider";
 import { useNotifications } from "@/lib/use-subscriptions";
 import { toNotice, type NoticeKind } from "@/lib/notifications";
 import {
-  countUnread,
   loadReadIds,
   saveReadIds,
+  READ_CHANGED_EVENT,
 } from "@/lib/notification-read";
+import { txserver } from "@/lib/txserver";
 
 const icons: Record<NoticeKind, typeof Bell> = {
   success: CheckCircle2,
@@ -43,16 +44,23 @@ export default function NotificationInbox() {
     () =>
       (data ?? []).map((notification) => {
         const notice = toNotice(notification);
+        const isRead =
+          typeof notification.unread === "boolean"
+            ? !notification.unread
+            : read.has(notice.id);
         return {
           ...notice,
           href: `/subscriptions/${notice.subscriptionId}`,
-          read: read.has(notice.id),
+          read: isRead,
         };
       }),
     [data, read],
   );
 
-  const unread = countUnread(items, read);
+  const serverReadState = (data ?? []).some(
+    (notification) => typeof notification.unread === "boolean",
+  );
+  const unread = items.filter((item) => !item.read).length;
   const visible =
     filter === "unread" ? items.filter((item) => !item.read) : items;
 
@@ -61,14 +69,34 @@ export default function NotificationInbox() {
     saveReadIds(next);
   }
 
-  function toggleRead(id: string) {
+  async function toggleRead(id: string) {
+    if (serverReadState) {
+      try {
+        await txserver.markNotificationRead(id);
+        await refetch();
+        window.dispatchEvent(new Event(READ_CHANGED_EVENT));
+      } catch {
+        // Leave the row as-is; the next poll reconciles.
+      }
+      return;
+    }
     const next = new Set(read);
     if (next.has(id)) next.delete(id);
     else next.add(id);
     persist(next);
   }
 
-  function markAllRead() {
+  async function markAllRead() {
+    if (serverReadState) {
+      try {
+        await txserver.markAllNotificationsRead();
+        await refetch();
+        window.dispatchEvent(new Event(READ_CHANGED_EVENT));
+      } catch {
+        // Leave the rows as-is; the next poll reconciles.
+      }
+      return;
+    }
     const next = new Set(read);
     for (const item of items) next.add(item.id);
     persist(next);

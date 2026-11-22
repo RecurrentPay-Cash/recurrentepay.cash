@@ -9,6 +9,12 @@ The web app is being wired to the txserver REST API. The contract below is what 
 client builds against. Endpoints already present in `develop` are marked ✅; everything else
 is new and must be built in the txserver worktree.
 
+> **Status (observed from the dapp worktree, 2026-11-22):** the `tx-server` branch commit
+> `fa87111` implements §1–§4, §6, §7, §15, §16, and the notification read-state work (§8)
+> plus the channel-level auto-cancel policy (§14) are present as uncommitted changes in that
+> worktree. The full txserver suite passes with them (371 tests). Still pending: §17
+> (`setPkh` prepare/broadcast) and §18.4 (server broadcast fallback).
+
 ---
 
 ## 0. TL;DR — what is missing

@@ -41,7 +41,7 @@ export function usePreparedAction(onDone?: () => void | Promise<void>): Prepared
         const signed = await wallet.signTransaction({
           unsignedHex: prepared.unsignedHex,
           sourceOutputs: prepared.sourceOutputs,
-          inputPaths: inputPathsFor(prepared),
+          inputPaths: inputPathsFor(prepared, wallet.addresses),
         });
         const result = await broadcast(signed);
         await onDone?.();

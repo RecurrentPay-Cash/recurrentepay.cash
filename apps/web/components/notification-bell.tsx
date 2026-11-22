@@ -9,18 +9,25 @@ import { countUnread, loadReadIds, READ_CHANGED_EVENT } from "@/lib/notification
 
 export default function NotificationBell() {
   const wallet = useWallet();
-  const { data } = useNotifications();
+  const { data, refetch } = useNotifications();
   const [read, setRead] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     setRead(loadReadIds());
-    const onChange = () => setRead(loadReadIds());
+    const onChange = () => {
+      setRead(loadReadIds());
+      void refetch();
+    };
     window.addEventListener(READ_CHANGED_EVENT, onChange);
     return () => window.removeEventListener(READ_CHANGED_EVENT, onChange);
-  }, []);
+  }, [refetch]);
 
   const unread =
-    wallet.session === null || data === null ? 0 : countUnread(data, read);
+    wallet.session === null || data === null
+      ? 0
+      : data.some((notification) => typeof notification.unread === "boolean")
+        ? data.filter((notification) => notification.unread !== false).length
+        : countUnread(data, read);
 
   return (
     <Link

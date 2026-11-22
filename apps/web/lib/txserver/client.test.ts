@@ -189,4 +189,40 @@ describe("TxServerClient", () => {
       }),
     ).toThrow(/no token/);
   });
+
+  it("marks one notification read and all notifications read", async () => {
+    const calls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      calls.push(url);
+      return jsonResponse(200, { id: 7, unread: false });
+    });
+    const { client } = clientWith(fetchImpl as unknown as typeof fetch);
+    await client.markNotificationRead(7);
+    await client.markAllNotificationsRead();
+    expect(calls).toEqual([
+      "http://tx.test/notifications/7/read",
+      "http://tx.test/notifications/read-all",
+    ]);
+  });
+
+  it("reads and writes the channel auto-cancel policy", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return jsonResponse(200, {
+        thresholdPeriods: 3,
+        graceSeconds: 0,
+        enabled: true,
+      });
+    });
+    const { client } = clientWith(fetchImpl as unknown as typeof fetch);
+    await client.channelAutoCancelPolicy();
+    await client.setChannelAutoCancelPolicy({
+      thresholdPeriods: 3,
+      graceSeconds: 0,
+      enabled: true,
+    });
+    expect(calls[0]?.url).toBe("http://tx.test/offchain/channel/auto-cancel");
+    expect(calls[1]?.init.method).toBe("PUT");
+  });
 });

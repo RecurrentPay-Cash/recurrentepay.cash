@@ -19,7 +19,7 @@ import Card from "@/components/ui/card";
 import SubscriptionCard from "@/components/subscription-card";
 import ScheduledCancelButton from "@/components/scheduled-cancel-button";
 import DunningNotice from "@/components/dunning-notice";
-import AutoCancelCard from "@/components/auto-cancel-card";
+import AutoCancelConnected from "@/components/auto-cancel-connected";
 import FirstRunChecklist from "@/components/first-run-checklist";
 import ConnectionBanner from "@/components/connection-banner";
 import SubscriptionCardSkeleton from "@/components/skeletons/subscription-card-skeleton";
@@ -232,7 +232,7 @@ export default function DashboardView({
             label: "Supportees",
             content: (
               <div className="space-y-4">
-                <AutoCancelCard defaultOn={false} threshold={3} />
+                <AutoCancelConnected />
                 {panel(
                   supportees,
                   <div className="space-y-4">

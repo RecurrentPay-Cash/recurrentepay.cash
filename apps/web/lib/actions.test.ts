@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { CashAddressType, encodeCashAddress, hexToBin } from "@bitauth/libauth";
 import type { WalletUtxo } from "@/lib/txserver";
 import {
   assertPrepared,
@@ -95,4 +96,48 @@ describe("wallet action input selection", () => {
       [3, "receive", 0],
     ]);
   });
+
+  it("maps a signable input address to the derived receive index by pkh", () => {
+    const addresses: DerivedAddress[] = [
+      {
+        index: 0,
+        address: cashaddr("11".repeat(20)),
+        pkh: "11".repeat(20),
+        pubkey: new Uint8Array(),
+      },
+      {
+        index: 4,
+        address: cashaddr("44".repeat(20)),
+        pkh: "44".repeat(20),
+        pubkey: new Uint8Array(),
+      },
+    ];
+    expect(
+      inputPathsFor(
+        {
+          unsignedHex: "00",
+          sourceOutputs: [{}],
+          signableInputs: [
+            { inputIndex: 0, address: cashaddr("44".repeat(20)) },
+            { inputIndex: 1, address: cashaddr("11".repeat(20)) },
+          ],
+        },
+        addresses,
+      ),
+    ).toEqual([
+      [0, "receive", 4],
+      [1, "receive", 0],
+    ]);
+  });
 });
+
+function cashaddr(pkhHex: string): string {
+  const encoded = encodeCashAddress({
+    prefix: "bchtest",
+    type: CashAddressType.p2pkh,
+    payload: hexToBin(pkhHex),
+  });
+  return typeof encoded === "string"
+    ? encoded
+    : (encoded as { address: string }).address;
+}

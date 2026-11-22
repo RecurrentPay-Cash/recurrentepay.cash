@@ -57,6 +57,17 @@ export interface NotificationView {
   createdAt: number;
   deliveredAt: number | null;
   deliveryAttempts: number;
+  /** When the caller read it (unix seconds), or null when unread. */
+  readAt?: number | null;
+  /** Whether the caller has not read it (server read-state). */
+  unread?: boolean;
+}
+
+/** The effective channel-level auto-cancel policy. */
+export interface ChannelAutoCancelPolicy {
+  thresholdPeriods: number;
+  graceSeconds: number;
+  enabled: boolean;
 }
 
 /** A channel plan (`GET /offchain/channels/:id`, `GET /offchain/plans`, …). */

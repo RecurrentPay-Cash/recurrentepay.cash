@@ -16,6 +16,7 @@ import type {
   WalletUtxo,
 } from "@/lib/txserver";
 import type { DerivedAddress } from "@/components/wallet-provider";
+import { pkhFromAddress } from "@/lib/wallet/derive";
 
 /** A wallet UTXO paired with the HD receive index it belongs to. */
 export interface WalletInput {
@@ -84,13 +85,26 @@ export function assertPrepared(
   }
 }
 
-/** Build WizardConnect `inputPaths` from the server's signable inputs. */
+/**
+ * Build WizardConnect `inputPaths` from the server's signable inputs.
+ *
+ * The txserver returns each signable input's `address` (it does not know the
+ * wallet's HD index). The web maps that address's pkh back to the derived
+ * receive index. Addresses are compared by pkh, so a network-prefix mismatch
+ * (`bchtest:` from the server vs `bitcoincash:` in production) does not matter.
+ */
 export function inputPathsFor(
   prepared: PreparedTransaction,
+  addresses: DerivedAddress[] = [],
 ): Array<[number, "receive", number]> {
-  return prepared.signableInputs.map((input: SignableInput) => [
-    input.inputIndex,
-    "receive",
-    input.addressIndex ?? 0,
-  ]);
+  return prepared.signableInputs.map((input: SignableInput) => {
+    const pkh = input.address ? pkhFromAddress(input.address) : null;
+    const match =
+      pkh === null ? undefined : addresses.find((address) => address.pkh === pkh);
+    return [
+      input.inputIndex,
+      "receive",
+      match?.index ?? input.addressIndex ?? 0,
+    ];
+  });
 }
