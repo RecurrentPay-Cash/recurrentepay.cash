@@ -391,3 +391,28 @@ POST /subscriptions/:id/setpkh/broadcast { signedHex }
 The presence input is the party's own (client signs); no oracle message. Same
 `sourceOutputs` requirement as §5.
 
+## 18. Creation wizard data + broadcast (P0 for creation)
+
+The web creation wizard is wired to the shared builder (`buildCarrier →
+wallet sign → stateCategory → buildCreation → wallet sign → discover → link`).
+It needs three data points the current plan/channel read does not expose:
+
+1. **`fundsCategory`** on the plan (the token category of the plan's asset) —
+   required to select the escrow input. Oracle plans additionally need the
+   oracle pubkey/price at creation (not built yet).
+2. **`supporteePkh`** — the channel's payout address as a 20-byte pkh. The
+   channel stores `payoutAddress` (cashaddr); expose the pkh (or let the web
+   decode it, which it already can).
+3. **`servicePkh`** — the platform service pkh. Expose it via a public
+   `GET /config` (or include it in channel/plan reads) so the wizard can build
+   the commitment.
+
+Also:
+4. **Broadcast**: the wizard currently asks the wallet to broadcast each signed
+   transaction (`broadcast: true`). A server-side `POST /wallet/broadcast { hex }`
+   fallback would make creation work even when a wallet does not broadcast
+   WizardConnect requests.
+5. **`sourceOutputs`** for the two creation transactions are built client-side by
+   the shared builder; no server change needed there.
+
+

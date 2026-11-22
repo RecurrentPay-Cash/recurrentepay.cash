@@ -14,6 +14,8 @@ export interface WebConfig {
   txserverUrl: string;
   /** BCH network for address display/encoding. */
   network: BchNetwork;
+  /** Platform service pkh (hex), used to build a subscription's commitment. */
+  servicePkh?: string;
 }
 
 const DEFAULT_TXSERVER_URL = "http://localhost:3001";
@@ -40,6 +42,11 @@ export function resolveConfig(
   return {
     txserverUrl: normalizeBase(raw && raw.length > 0 ? raw : DEFAULT_TXSERVER_URL),
     network: parseNetwork(env.NEXT_PUBLIC_BCH_NETWORK),
+    servicePkh:
+      env.NEXT_PUBLIC_SERVICE_PKH !== undefined &&
+      /^[0-9a-f]{40}$/i.test(env.NEXT_PUBLIC_SERVICE_PKH)
+        ? env.NEXT_PUBLIC_SERVICE_PKH.toLowerCase()
+        : undefined,
   };
 }
 
@@ -47,4 +54,5 @@ export function resolveConfig(
 export const webConfig: WebConfig = resolveConfig({
   NEXT_PUBLIC_TXSERVER_URL: process.env.NEXT_PUBLIC_TXSERVER_URL,
   NEXT_PUBLIC_BCH_NETWORK: process.env.NEXT_PUBLIC_BCH_NETWORK,
+  NEXT_PUBLIC_SERVICE_PKH: process.env.NEXT_PUBLIC_SERVICE_PKH,
 });

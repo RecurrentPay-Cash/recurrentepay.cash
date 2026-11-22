@@ -71,11 +71,8 @@ export interface PlanView {
   benefits: string[] | null;
   defaultMode: number;
   visible: boolean;
-  /**
-   * Display unit (USD/XAU/PUSD/MUSD/BCH). Optional until the txserver exposes
-   * it (handoff §7); the web derives a fallback from `asset` when absent.
-   */
-  unit?: string;
+  /** Display denomination (`BCH`/`PUSD`/`MUSD`/`USD`/`XAU`), or null when unset. */
+  unit: string | null;
 }
 
 /** A channel with its visible plans. */
