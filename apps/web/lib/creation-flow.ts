@@ -140,14 +140,37 @@ export async function createSubscriptionFlow(
       `Your wallet holds no ${terms.fundsCategory.slice(0, 8)}… tokens to fund the first period.`,
     );
   }
-  // Extra BCH inputs for covenant dust + fee (one plain BCH UTXO is enough).
-  const feePairs = inputs
-    .filter(
-      (input) =>
-        (input.utxo.token === undefined || input.utxo.token === null) &&
-        input.utxo !== bch.utxo,
-    )
-    .slice(0, 1);
+
+  // Fee inputs for the creation tx: the carrier's change output (deterministic
+  // outpoint `(P, 1)`, address index 0) plus, if present, one other BCH UTXO.
+  // Using the carrier change guarantees the covenant dust + fee are covered even
+  // when the wallet holds a single BCH UTXO.
+  const feeSpecs: Array<{ utxo: CreationUtxo; addressIndex: number }> = [];
+  const carrierChange = carrier.transaction.outputs[1];
+  if (carrierChange !== undefined && carrierChange.valueSatoshis > 0n) {
+    feeSpecs.push({
+      utxo: {
+        txid: stateCategory,
+        vout: 1,
+        satoshis: carrierChange.valueSatoshis,
+        lockingBytecode: supporterLock,
+      },
+      addressIndex: 0,
+    });
+  }
+  let extraBchAdded = false;
+  for (const pair of inputs) {
+    if (extraBchAdded) break;
+    if (pair.utxo.token === undefined || pair.utxo.token === null) {
+      if (pair.utxo !== bch.utxo) {
+        feeSpecs.push({
+          utxo: toCreationUtxo(pair.utxo),
+          addressIndex: pair.addressIndex,
+        });
+        extraBchAdded = true;
+      }
+    }
+  }
 
   const creation = buildCreation({
     terms: {
@@ -168,7 +191,7 @@ export async function createSubscriptionFlow(
       lockingBytecode: supporterLock,
     },
     fundsInputs: [toCreationUtxo(fundsInput.utxo)],
-    feeInputs: feePairs.map((pair) => toCreationUtxo(pair.utxo)),
+    feeInputs: feeSpecs.map((spec) => spec.utxo),
     changeLockingBytecode: supporterLock,
     network: networkPrefix(deps.network),
   });
@@ -177,11 +200,11 @@ export async function createSubscriptionFlow(
   const fullInputPaths: Array<[number, "receive", number]> = [
     [0, "receive", bch.addressIndex],
     [1, "receive", fundsInput.addressIndex],
-    ...feePairs.map(
-      (pair, index): [number, "receive", number] => [
+    ...feeSpecs.map(
+      (spec, index): [number, "receive", number] => [
         2 + index,
         "receive",
-        pair.addressIndex,
+        spec.addressIndex,
       ],
     ),
   ];
