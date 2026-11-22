@@ -9,6 +9,8 @@
  */
 export type BchNetwork = "mainnet" | "testnet" | "regtest";
 
+import type { UnitKey } from "@/lib/units";
+
 export interface WebConfig {
   /** Base URL of the txserver REST API (no trailing slash). */
   txserverUrl: string;
@@ -16,6 +18,11 @@ export interface WebConfig {
   network: BchNetwork;
   /** Platform service pkh (hex), used to build a subscription's commitment. */
   servicePkh?: string;
+  /**
+   * Known stablecoin **funds categories** by display unit (PUSD/MUSD). Used as a
+   * fallback when a plan's `asset` is the coarse `'token'` rather than a category.
+   */
+  tokenCategories: Partial<Record<UnitKey, string>>;
 }
 
 const DEFAULT_TXSERVER_URL = "http://localhost:3001";
@@ -29,6 +36,13 @@ function parseNetwork(value: string | undefined): BchNetwork {
     return value;
   }
   return "mainnet";
+}
+
+/** A 32-byte token category in display (UI) order. */
+function parseCategory(value: string | undefined): string | undefined {
+  return value !== undefined && /^[0-9a-f]{64}$/i.test(value)
+    ? value.toLowerCase()
+    : undefined;
 }
 
 /**
@@ -47,6 +61,10 @@ export function resolveConfig(
       /^[0-9a-f]{40}$/i.test(env.NEXT_PUBLIC_SERVICE_PKH)
         ? env.NEXT_PUBLIC_SERVICE_PKH.toLowerCase()
         : undefined,
+    tokenCategories: {
+      PUSD: parseCategory(env.NEXT_PUBLIC_PUSD_CATEGORY),
+      MUSD: parseCategory(env.NEXT_PUBLIC_MUSD_CATEGORY),
+    },
   };
 }
 
@@ -55,4 +73,6 @@ export const webConfig: WebConfig = resolveConfig({
   NEXT_PUBLIC_TXSERVER_URL: process.env.NEXT_PUBLIC_TXSERVER_URL,
   NEXT_PUBLIC_BCH_NETWORK: process.env.NEXT_PUBLIC_BCH_NETWORK,
   NEXT_PUBLIC_SERVICE_PKH: process.env.NEXT_PUBLIC_SERVICE_PKH,
+  NEXT_PUBLIC_PUSD_CATEGORY: process.env.NEXT_PUBLIC_PUSD_CATEGORY,
+  NEXT_PUBLIC_MUSD_CATEGORY: process.env.NEXT_PUBLIC_MUSD_CATEGORY,
 });

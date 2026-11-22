@@ -44,7 +44,7 @@ describe("planFromView", () => {
   });
 
   it("maps an oracle plan (BCH asset) without a token category", () => {
-    const mapped = planFromView(plan({ asset: "BCH", unit: "USD" }));
+    const mapped = planFromView(plan({ asset: "BCH", unit: "USD" }), {});
     expect(mapped.unit).toBe("USD");
     expect(mapped.fundsCategory).toBeUndefined();
     expect(mapped.settlementNote).toMatch(/oracle/i);
@@ -53,6 +53,30 @@ describe("planFromView", () => {
   it("falls back to a unit derived from the asset when unset", () => {
     expect(planFromView(plan({ unit: null, asset: "BCH" })).unit).toBe("USD");
     expect(planFromView(plan({ unit: null })).unit).toBe("PUSD");
+  });
+
+  it("falls back to a known stablecoin category when asset is coarse 'token'", () => {
+    const mapped = planFromView(
+      plan({ asset: "token", unit: "PUSD" }),
+      { PUSD: "cc".repeat(32), MUSD: "dd".repeat(32) },
+    );
+    expect(mapped.fundsCategory).toBe("cc".repeat(32));
+  });
+
+  it("prefers a real category on the plan's asset over the fallback", () => {
+    const mapped = planFromView(
+      plan({ asset: "ee".repeat(32), unit: "PUSD" }),
+      { PUSD: "cc".repeat(32) },
+    );
+    expect(mapped.fundsCategory).toBe("ee".repeat(32));
+  });
+
+  it("has no funds category for an oracle (BCH) plan", () => {
+    const mapped = planFromView(
+      plan({ asset: "BCH", unit: "USD" }),
+      { PUSD: "cc".repeat(32) },
+    );
+    expect(mapped.fundsCategory).toBeUndefined();
   });
 
   it("maps mode A from defaultMode 0", () => {

@@ -45,9 +45,17 @@ function fallbackUnit(asset: string): UnitKey {
 }
 
 /** Map a txserver plan to the design's `ChannelPlan`. */
-export function planFromView(plan: PlanView): ChannelPlan {
+export function planFromView(
+  plan: PlanView,
+  tokenCategories: Partial<Record<UnitKey, string>> = webConfig.tokenCategories,
+): ChannelPlan {
   const unit = isUnit(plan.unit) ? plan.unit : fallbackUnit(plan.asset);
   const period = periodFromSeconds(plan.period);
+  // The funds category is the plan's `asset` when it is a real category; the demo
+  // seed uses the coarse `'token'`, so fall back to the known stablecoin category
+  // for the display unit (PUSD/MUSD from env).
+  const fundsCategory =
+    isHex64(plan.asset) ? plan.asset : (tokenCategories[unit] ?? undefined);
   return {
     id: String(plan.id),
     title: plan.title,
@@ -61,7 +69,7 @@ export function planFromView(plan: PlanView): ChannelPlan {
     visible: plan.visible,
     settlementNote:
       unit === "USD" || unit === "XAU" ? "Settled in BCH via oracle" : undefined,
-    fundsCategory: isHex64(plan.asset) ? plan.asset : undefined,
+    fundsCategory,
     txPlanId: plan.id,
   };
 }
@@ -73,7 +81,7 @@ export function channelFromView(view: ChannelView): Channel {
     title: view.title,
     description: view.description ?? "",
     cover: view.cover ?? undefined,
-    plans: view.plans.map(planFromView),
+    plans: view.plans.map((plan) => planFromView(plan)),
     messages: {},
     supporteePkh: view.payoutAddress
       ? (pkhFromAddress(view.payoutAddress) ?? undefined)
