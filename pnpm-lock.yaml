@@ -197,6 +197,9 @@ importers:
       '@types/node':
         specifier: 22.10.2
         version: 22.10.2
+      cashscript:
+        specifier: 0.14.0
+        version: 0.14.0
       jest:
         specifier: 29.7.0
         version: 29.7.0(@types/node@22.10.2)
@@ -4520,7 +4523,7 @@ snapshots:
 
   '@types/ws@8.18.2':
     dependencies:
-      '@types/node': 22.10.2
+      '@types/node': 26.6.6
 
   '@types/yargs-parser@21.0.3': {}
 

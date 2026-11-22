@@ -174,12 +174,17 @@ Pre-work disclosure: contracts+contract-tests are the ONLY items done before Nov
   shared by web, txserver and tests (parity with the contract's own derivation)
 - [x] 7.5 Fee helper — `perPeriodFee = max(amount·SERVICE_FEE_PERCENT/100, MIN_FEE_PER_PERIOD)`,
   `fee = m·perPeriodFee`; unit tests incl. the floor crossover
-- [ ] 7.6 **Creation builder** — the two-tx flow: build carrier `P` (output 0 = genesis carrier),
+- [x] 7.6 **Creation builder** — the two-tx flow: build carrier `P` (output 0 = genesis carrier),
   sign, hash → `stateCategory`, derive the covenant address, build creation `C` (one `mutable` state
   NFT + escrow ≥ `amount + seed`, co-created), sign, broadcast `P` then `C`. Enforce the creation
   invariants (single `mutable` NFT, no `minting`, `amountNext = amount`). **Oracle subs:** include the
   first oracle message and initialize `lastRate` (and store `oraclePkHash`). Shared by web + tests;
   unit-test the category/address derivation against the signed carrier bytes
+  — **Token path:** `packages/shared/src/creation.ts` — `buildCarrier` (unsigned `P` + source
+  outputs), `stateCategoryFromCarrier` (txid of the signed bytes), `buildCreation` (one `mutable`
+  state NFT + co-created escrow ≥ `amount + seed` + token/BCH change, `nLockTime = now`),
+  `validateCreationInvariants`, `p2sh32Address`. Covenant address cross-checked against
+  `Contract.lockingBytecode`. **Oracle creation** (first message / `lastRate`) still pending.
 - [ ] 7.7 **Oracle helpers** — GP 16-byte message parse/serialize; `oraclePkHash` ↔ pubkey mapping;
   freshness validation (`<= now`, `>= periodStart`, `<= FRESHNESS`, `contentSequence > 0`);
   `gross_sats = m·amount_cents·1e8/price_cents`. Unit tests incl. stale/future/earlier-period cases
