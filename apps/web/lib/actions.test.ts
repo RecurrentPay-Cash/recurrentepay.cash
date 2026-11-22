@@ -11,9 +11,14 @@ import {
 } from "./actions";
 import type { DerivedAddress } from "@/components/wallet-provider";
 
+const PKH0 = "00".repeat(20);
+const PKH1 = "11".repeat(20);
+const LOCK0 = "76a914" + PKH0 + "88ac";
+const LOCK1 = "76a914" + PKH1 + "88ac";
+
 const ADDRESSES: DerivedAddress[] = [
-  { index: 0, address: "bchtest:q0", pkh: "00", pubkey: new Uint8Array() },
-  { index: 1, address: "bchtest:q1", pkh: "11", pubkey: new Uint8Array() },
+  { index: 0, address: cashaddr(PKH0), pkh: PKH0, pubkey: new Uint8Array() },
+  { index: 1, address: cashaddr(PKH1), pkh: PKH1, pubkey: new Uint8Array() },
 ];
 
 function utxo(overrides: Partial<WalletUtxo> = {}): WalletUtxo {
@@ -21,8 +26,8 @@ function utxo(overrides: Partial<WalletUtxo> = {}): WalletUtxo {
     txid: "aa",
     vout: 0,
     satoshis: "1000",
-    lockingBytecode: "76a914...88ac",
-    address: "bchtest:q0",
+    lockingBytecode: LOCK0,
+    address: ADDRESSES[0]!.address,
     ...overrides,
   };
 }
@@ -32,14 +37,28 @@ function input(addressIndex = 0, overrides: Partial<WalletUtxo> = {}): WalletInp
 }
 
 describe("wallet action input selection", () => {
-  it("pairs UTXOs with the derived address index", () => {
+  it("pairs UTXOs with the derived address index by pkh", () => {
     const inputs = walletInputs(
-      [utxo({ address: "bchtest:q0" }), utxo({ address: "bchtest:q1" }), utxo({ address: "elsewhere" })],
+      [
+        utxo({ address: ADDRESSES[0]!.address, lockingBytecode: LOCK0 }),
+        utxo({ address: ADDRESSES[1]!.address, lockingBytecode: LOCK1 }),
+        utxo({ txid: "dd", address: cashaddr("22".repeat(20)) }),
+      ],
       ADDRESSES,
     );
     expect(inputs).toHaveLength(2);
-    expect(inputs[0].addressIndex).toBe(0);
-    expect(inputs[1].addressIndex).toBe(1);
+    expect(inputs[0]!.addressIndex).toBe(0);
+    expect(inputs[1]!.addressIndex).toBe(1);
+  });
+
+  it("matches by locking bytecode when the address prefix differs (mainnet)", () => {
+    // The txserver currently encodes `bchtest:` even for a mainnet pkh.
+    const inputs = walletInputs(
+      [utxo({ address: "bchtest:qnotavalidaddress", lockingBytecode: LOCK1 })],
+      ADDRESSES,
+    );
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]!.addressIndex).toBe(1);
   });
 
   it("selects a plain BCH input and ignores token inputs", () => {

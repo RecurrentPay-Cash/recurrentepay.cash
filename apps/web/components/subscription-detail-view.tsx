@@ -20,7 +20,7 @@ import ConnectionBanner from "@/components/connection-banner";
 import ScheduledCancelButton from "@/components/scheduled-cancel-button";
 import SubscriptionActions from "@/components/subscription-actions";
 import { useWallet } from "@/components/wallet-provider";
-import { useSubscription } from "@/lib/use-subscriptions";
+import { useSubscription, usePulls } from "@/lib/use-subscriptions";
 import {
   cardStatus,
   fallbackTitle,
@@ -28,33 +28,39 @@ import {
   unitFor,
 } from "@/lib/subscriptions";
 import { formatTimestamp, toNotice } from "@/lib/notifications";
-import type { NotificationView, SubscriptionView } from "@/lib/txserver";
+import type {
+  NotificationView,
+  PullView,
+  SubscriptionView,
+} from "@/lib/txserver";
 
-function pullEntries(
-  view: SubscriptionView,
-  history: NotificationView[],
-): PullEntry[] {
+function pullEntries(view: SubscriptionView, pulls: PullView[]): PullEntry[] {
   const settleUnit = view.assetType === "oracle" ? "BCH" : unitFor(view);
-  return history
-    .filter((event) => event.type === "pull_success")
-    .map((event) => {
-      const payload = event.payload as Record<string, unknown>;
-      return {
-        id: String(event.id),
-        date: formatTimestamp(event.createdAt),
-        amountMinor: String(payload.gross ?? "0"),
-        unit: settleUnit,
-        txid: String(payload.txid ?? ""),
-        status: "paid" as const,
-      };
-    });
+  return pulls.map((pull) => {
+    const status: PullEntry["status"] =
+      pull.status === "failed"
+        ? "failed"
+        : pull.status === "accepted" || pull.status === "confirmed"
+          ? "paid"
+          : "retrying";
+    return {
+      id: String(pull.id),
+      date: formatTimestamp(pull.broadcastAt),
+      amountMinor: pull.gross,
+      unit: settleUnit,
+      txid: pull.txid,
+      status,
+    };
+  });
 }
 
 function DetailBody({
   view,
+  pulls,
   onChanged,
 }: {
   view: SubscriptionView;
+  pulls: PullView[];
   onChanged?: () => void;
 }) {
   const wallet = useWallet();
@@ -64,7 +70,8 @@ function DetailBody({
   const now = Math.floor(Date.now() / 1000);
   const history = (view.history ?? []) as NotificationView[];
   const notices = history.slice(0, 8).map(toNotice);
-  const pulls = pullEntries(view, history);
+  const pullList = pullEntries(view, pulls);
+  const title = view.planTitle ?? fallbackTitle(view);
   const isPaused = view.status === "paused";
   const boundary = Math.max(now, view.nextPaymentAt);
   const boundaryInLabel =
@@ -85,7 +92,7 @@ function DetailBody({
             <p className="text-label uppercase text-ink-subtle">
               {role === "supportee" ? "Supportee" : "Supporter"}
             </p>
-            <h1 className="mt-1 text-display text-ink">{fallbackTitle(view)}</h1>
+            <h1 className="mt-1 text-display text-ink">{title}</h1>
             <p className="mt-1 text-body text-ink-muted">
               <Amount minor={view.amount} unit={unit} /> /{" "}
               {Math.max(1, Math.round(view.period / 86_400))} days
@@ -119,7 +126,7 @@ function DetailBody({
               servicePkh={view.servicePkh}
               category={view.stateCategory}
             />
-            <PullHistory pulls={pulls} />
+            <PullHistory pulls={pullList} />
             <NotificationList notices={notices} />
           </div>
 
@@ -202,6 +209,7 @@ export default function SubscriptionDetailView({
 }) {
   const wallet = useWallet();
   const { data, loading, error, refetch } = useSubscription(stateCategory);
+  const pulls = usePulls(stateCategory);
 
   return (
     <>
@@ -237,7 +245,11 @@ export default function SubscriptionDetailView({
             description="It may belong to another wallet, or the txserver has not discovered it yet."
           />
         ) : (
-          <DetailBody view={data} onChanged={() => void refetch()} />
+          <DetailBody
+            view={data}
+            pulls={pulls.data ?? []}
+            onChanged={() => void refetch()}
+          />
         )}
       </main>
     </>

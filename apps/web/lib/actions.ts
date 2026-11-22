@@ -24,14 +24,35 @@ export interface WalletInput {
   addressIndex: number;
 }
 
-/** Pair UTXOs with the derived address indices the app knows. */
+/**
+ * The pkh inside a P2PKH locking bytecode (`76a914<pkh>88ac`), or null.
+ * Used when the API's `address` string uses a different network prefix
+ * (the txserver currently encodes `bchtest:` even for mainnet).
+ */
+export function pkhFromP2pkhLock(lockingBytecode: string): string | null {
+  const normalized = lockingBytecode.toLowerCase();
+  if (
+    normalized.length !== 50 ||
+    !normalized.startsWith("76a914") ||
+    !normalized.endsWith("88ac")
+  ) {
+    return null;
+  }
+  return normalized.slice(6, 46);
+}
+
+/** Pair UTXOs with the derived address indices the app knows (matched by pkh). */
 export function walletInputs(
   utxos: WalletUtxo[],
   addresses: DerivedAddress[],
 ): WalletInput[] {
-  const indexByAddress = new Map(addresses.map((a) => [a.address, a.index]));
+  const indexByPkh = new Map(
+    addresses.map((address) => [address.pkh.toLowerCase(), address.index]),
+  );
   return utxos.flatMap((utxo) => {
-    const addressIndex = indexByAddress.get(utxo.address);
+    const pkh =
+      pkhFromAddress(utxo.address) ?? pkhFromP2pkhLock(utxo.lockingBytecode);
+    const addressIndex = pkh === null ? undefined : indexByPkh.get(pkh);
     return addressIndex === undefined ? [] : [{ utxo, addressIndex }];
   });
 }

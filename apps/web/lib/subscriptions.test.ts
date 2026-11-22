@@ -112,6 +112,11 @@ describe("subscription view mapping", () => {
     expect(model.subtitle).toContain("…");
   });
 
+  it("prefers the linked plan title when present", () => {
+    const model = toCardModel(view({ planTitle: "Pro plan" }), NOW, "supporter");
+    expect(model.title).toBe("Pro plan");
+  });
+
   it("shortens pkhs", () => {
     expect(shortPkh("1111111111222222222233333333334444444444")).toBe(
       "1111…4444",

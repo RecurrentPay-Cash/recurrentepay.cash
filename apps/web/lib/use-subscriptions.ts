@@ -2,7 +2,7 @@
 
 /** Client-side data hooks for the txserver reads. */
 import { useCallback, useEffect, useState } from "react";
-import { txserver, type SubscriptionView } from "@/lib/txserver";
+import { txserver, type PullView, type SubscriptionView } from "@/lib/txserver";
 import { useWallet } from "@/components/wallet-provider";
 
 interface Resource<T> {
@@ -73,4 +73,17 @@ export function useNotifications() {
   const { session } = useWallet();
   const load = session === null ? null : () => txserver.listNotifications();
   return useAuthedResource(load, [session?.token]);
+}
+
+/** A subscription's pull (payment) history. */
+export function usePulls(stateCategory: string | undefined) {
+  const { session } = useWallet();
+  const load =
+    session === null || stateCategory === undefined
+      ? null
+      : () => txserver.listPulls(stateCategory);
+  return useAuthedResource<PullView[]>(load, [
+    session?.token,
+    stateCategory,
+  ]);
 }

@@ -20,6 +20,7 @@ import type {
   PlanUpsertInput,
   PlanView,
   PreparedTransaction,
+  PullView,
   ScheduledCancelView,
   Session,
   SignableInput,
@@ -202,6 +203,13 @@ export class TxServerClient {
   async getSubscription(stateCategory: string): Promise<SubscriptionView> {
     return this.request<SubscriptionView>(
       `/subscriptions/${encodeURIComponent(stateCategory)}`,
+    );
+  }
+
+  /** The caller's pull (payment) history for a subscription, newest first. */
+  async listPulls(stateCategory: string): Promise<PullView[]> {
+    return this.request<PullView[]>(
+      `/subscriptions/${encodeURIComponent(stateCategory)}/pulls`,
     );
   }
 

@@ -46,6 +46,23 @@ export interface SubscriptionView {
   owedPreSettle: string;
   futurePeriods: string;
   history?: unknown[];
+  /** Plan/channel context (when the sub is linked to a plan). */
+  channelId?: number;
+  planId?: number;
+  planTitle?: string;
+  benefits?: string[];
+}
+
+/** A pull in a subscription's payment history (`GET /subscriptions/:id/pulls`). */
+export interface PullView {
+  id: number;
+  txid: string;
+  periodsSettled: string;
+  gross: string;
+  fee: string;
+  broadcastAt: number;
+  /** `accepted` | `confirmed` | `failed`. */
+  status: string;
 }
 
 /** A persisted notification row (`GET /notifications`). */

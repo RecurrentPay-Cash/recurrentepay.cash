@@ -70,6 +70,25 @@ export default function SubscriptionActions({
     return walletInputs(utxos, wallet.addresses);
   }
 
+  /**
+   * The sub's funds category. The view does not expose it directly (handoff §15),
+   * so fall back to the linked plan's `asset` when it is a 32-byte category.
+   */
+  async function resolveFundsCategory(): Promise<string | undefined> {
+    if (view.fundsCategory !== undefined) return view.fundsCategory;
+    if (view.channelId === undefined) return undefined;
+    try {
+      const channel = await txserver.getChannel(view.channelId);
+      const plan = channel.plans.find((candidate) => candidate.id === view.planId);
+      const asset = plan?.asset;
+      return asset !== undefined && /^[0-9a-f]{64}$/i.test(asset)
+        ? asset
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async function execute(kind: ActionKind) {
     try {
       const inputs = await loadInputs();
@@ -79,14 +98,15 @@ export default function SubscriptionActions({
             "Oracle top-up is not exposed by the txserver yet (handoff §16).",
           );
         }
-        if (view.fundsCategory === undefined) {
+        const fundsCategory = await resolveFundsCategory();
+        if (fundsCategory === undefined) {
           throw new Error(
-            "The txserver did not expose the funds category (handoff §15).",
+            "The subscription's token category is not available (handoff §15).",
           );
         }
         const input = selectTokenInput(
           inputs,
-          view.fundsCategory,
+          fundsCategory,
           BigInt(view.amountNext),
         );
         if (input === null) {
@@ -139,14 +159,15 @@ export default function SubscriptionActions({
           (signed) => txserver.broadcastOracleReactivate(view.stateCategory, signed),
         );
       }
-      if (view.fundsCategory === undefined) {
+      const fundsCategory = await resolveFundsCategory();
+      if (fundsCategory === undefined) {
         throw new Error(
-          "The txserver did not expose the funds category (handoff §15).",
+          "The subscription's token category is not available (handoff §15).",
         );
       }
       const input = selectTokenInput(
         inputs,
-        view.fundsCategory,
+        fundsCategory,
         BigInt(view.amountNext),
       );
       if (input === null) {

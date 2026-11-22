@@ -110,7 +110,7 @@ export function toCardModel(
   const unit = unitFor(view);
   const periodDays = Math.max(1, Math.round(view.period / DAY));
   return {
-    title: fallbackTitle(view),
+    title: view.planTitle ?? fallbackTitle(view),
     subtitle:
       role === "supportee"
         ? `Supporter ${shortPkh(view.supporterPkh)}`
