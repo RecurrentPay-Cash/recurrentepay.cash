@@ -5,6 +5,7 @@ import "./globals.css";
 import BlazeBanner from "@/components/blaze-banner";
 import AppFooter from "@/components/app-footer";
 import { ToastProvider } from "@/components/ui/toast";
+import { WalletProvider } from "@/components/wallet-provider";
 
 const poppins = Poppins({
   subsets: ["latin"],
@@ -44,11 +45,13 @@ export default function RootLayout({
               "(function(){try{var p=new URLSearchParams(location.search).get('theme');var t=localStorage.getItem('theme');var dark;if(p==='dark'||p==='light'){dark=p==='dark';}else{dark=t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches);}if(dark){document.documentElement.classList.add('dark');}}catch(e){}})();",
           }}
         />
-        <ToastProvider>
-          <BlazeBanner />
-          <div className="flex flex-1 flex-col">{children}</div>
-          <AppFooter />
-        </ToastProvider>
+        <WalletProvider>
+          <ToastProvider>
+            <BlazeBanner />
+            <div className="flex flex-1 flex-col">{children}</div>
+            <AppFooter />
+          </ToastProvider>
+        </WalletProvider>
       </body>
     </html>
   );
