@@ -21,6 +21,8 @@ export interface SubscriptionView {
   stateOutpoint: string | null;
   escrowOutpoint: string | null;
   assetType: "token" | "oracle";
+  /** Token category of the sub's funds UTXO (token subs only; handoff §15). */
+  fundsCategory?: string;
   mode: number;
   role: PartyRole;
   supporterPkh: string;

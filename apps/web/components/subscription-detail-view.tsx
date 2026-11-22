@@ -18,6 +18,7 @@ import PullHistory, { type PullEntry } from "@/components/pull-history";
 import NotificationList from "@/components/notification-list";
 import ConnectionBanner from "@/components/connection-banner";
 import ScheduledCancelButton from "@/components/scheduled-cancel-button";
+import SubscriptionActions from "@/components/subscription-actions";
 import { useWallet } from "@/components/wallet-provider";
 import { useSubscription } from "@/lib/use-subscriptions";
 import {
@@ -49,7 +50,13 @@ function pullEntries(
     });
 }
 
-function DetailBody({ view }: { view: SubscriptionView }) {
+function DetailBody({
+  view,
+  onChanged,
+}: {
+  view: SubscriptionView;
+  onChanged?: () => void;
+}) {
   const wallet = useWallet();
   const role = view.role === "supportee" ? "supportee" : "supporter";
   const unit = unitFor(view);
@@ -153,6 +160,7 @@ function DetailBody({ view }: { view: SubscriptionView }) {
               </dl>
 
               <div className="mt-4 flex flex-wrap gap-2">
+                <SubscriptionActions view={view} onChanged={onChanged} />
                 {view.status !== "canceled" && (
                   <ScheduledCancelButton
                     view={view}
@@ -229,7 +237,7 @@ export default function SubscriptionDetailView({
             description="It may belong to another wallet, or the txserver has not discovered it yet."
           />
         ) : (
-          <DetailBody view={data} />
+          <DetailBody view={data} onChanged={() => void refetch()} />
         )}
       </main>
     </>

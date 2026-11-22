@@ -355,3 +355,39 @@ but the API stores it per subscription (`subscription_id`). To wire the UI eithe
 The current per-sub `POST /subscriptions/:id/auto-cancel-policy` stays for
 override/testing.
 
+## 15. Expose `fundsCategory` on SubscriptionView (P1)
+
+The web selects a matching token UTXO to fund/reactivate a token subscription and
+must compare against the sub's funds category. `SubscriptionView` exposes
+`assetType` but not `fundsCategory` (the row has it).
+
+**Need:** add `fundsCategory` (hex) to `GET /subscriptions` and
+`GET /subscriptions/:id`. Without it the web cannot select a token input and
+shows "funds category not exposed (handoff §15)".
+
+## 16. Oracle `fund` route (P1)
+
+The token path has `fund-token/prepare|broadcast`; the oracle path has no `fund`.
+The supporter top-up on a BCH sub needs:
+
+```
+POST /subscriptions/:id/fund/prepare
+POST /subscriptions/:id/fund/broadcast
+```
+
+using the oracle contract's `fund` (no oracle message, state unchanged, absorbs
+same-category BCH strays). Same `sourceOutputs` requirement as §5.
+
+## 17. `setPkh` prepare/broadcast (P2)
+
+The supporter's unilateral pkh transfer (`setPkh`) has no API route. The web shows
+a "Transfer" action; it needs:
+
+```
+POST /subscriptions/:id/setpkh/prepare   { role: "supporter"|"supportee", newPkh }
+POST /subscriptions/:id/setpkh/broadcast { signedHex }
+```
+
+The presence input is the party's own (client signs); no oracle message. Same
+`sourceOutputs` requirement as §5.
+

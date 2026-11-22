@@ -402,6 +402,9 @@ Pre-work disclosure: contracts+contract-tests are the ONLY items done before Nov
   requirements
   — **Phase 1:** cancel is **scheduled via the txserver** (done). Top-up/withdraw/reactivate with
   wallet signing land in Phase 2.
+  — **Phase 2:** prepare → WizardConnect sign → broadcast runner (`lib/use-action.ts`,
+  `lib/actions.ts`) and the detail-page action dialogs for fund/withdraw/reactivate. End-to-end is
+  gated on handoff §5 (`sourceOutputs`), §15 (`fundsCategory`), and §16 (oracle `fund`).
 - [x] 9.6 Sub detail: history, notifications, receipt display
   — **Phase 1:** live subscription + notification history from the txserver; pulls derived from
   `pull_success` notifications. Receipt display stays hidden (post-MVP).
