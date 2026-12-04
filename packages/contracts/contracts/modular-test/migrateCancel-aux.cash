@@ -1,0 +1,68 @@
+pragma cashscript ^0.14.0;
+
+// =============================================================================
+// modular-test/migrateCancel-aux.cash — migrateCancel-aux (modular-test.md §3.2)
+//
+// Param-free aux for migrate + cancel. Pairs with main.migrateCancel (aux id 3).
+// Main distinguishes the two paths by OUTPUT SHAPE (state NFT recreated =
+// migrate, burned = cancel); the aux enforces the aux-count rule (§3.3, §3.5):
+//   * migrate requires it is the ONLY aux present;
+//   * cancel requires ALL THREE auxs present (so the other two are forced in and
+//     burned).
+// =============================================================================
+
+bytes constant AUX_ID = 0x03;
+
+function isPresent(bytes20 pkh) returns (bool) {
+    bool present = false;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].lockingBytecode == new LockingBytecodeP2PKH(pkh)) { present = true; }
+        if (tx.inputs[i].lockingBytecode == new LockingBytecodeP2SH20(pkh)) { present = true; }
+    }
+    return present;
+}
+
+function mainPresent(bytes stateCategory) returns (bool) {
+    bool present = false;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].tokenCategory == stateCategory + 0x01) { present = true; }
+    }
+    require(present, "migrateCancel-aux: main input required");
+    return true;
+}
+
+// Count the aux NFTs (category + a 1-byte id commitment) present as inputs.
+function auxCount(bytes stateCategory) returns (int) {
+    int count = 0;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].tokenCategory == stateCategory) {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+contract MigrateCancelAux() {
+
+    // migrate: supporter + supportee presence; this must be the ONLY aux present.
+    function migrate(bytes20 supporterPkh, bytes20 supporteePkh) {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(mainPresent(stateCategory), "migrateCancel-aux: main input required");
+        require(isPresent(supporterPkh) && isPresent(supporteePkh), "migrateCancel-aux: mutual presence required");
+        require(auxCount(stateCategory) == 1, "migrateCancel-aux: migrate must be the only aux");
+    }
+
+    // cancel: any present party; requires ALL THREE auxs present (burned).
+    function cancel(bytes20 supporterPkh, bytes20 supporteePkh, bytes20 servicePkh) {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(mainPresent(stateCategory), "migrateCancel-aux: main input required");
+        require(
+            isPresent(supporterPkh) || isPresent(supporteePkh) || isPresent(servicePkh),
+            "migrateCancel-aux: unauthorised"
+        );
+        require(auxCount(stateCategory) == 3, "migrateCancel-aux: cancel requires all three auxs");
+        for (int i = 0; i < tx.outputs.length; i++) {
+            require(tx.outputs[i].tokenCategory != stateCategory, "migrateCancel-aux: auxs must be burned");
+        }
+    }
+}

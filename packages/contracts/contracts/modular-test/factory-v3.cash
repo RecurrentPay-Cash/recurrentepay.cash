@@ -1,0 +1,99 @@
+pragma cashscript ^0.14.0;
+
+// =============================================================================
+// RecurrentPay.Cash — modular-test/factory-v3.cash
+//
+// SPIKE ARTIFACT — factory v2 + the 3 aux NFTs at genesis (modular-test.md §3.8).
+//
+// v3 is byte-for-byte v2 except `create` ALSO requires the three aux NFTs to
+// exist as outputs: category `stateCategory` (immutable, capability `none`),
+// commitments `0x01` (settle-aux), `0x02` (no-settle-aux), `0x03`
+// (migrateCancel-aux), each exactly once. The factory does NOT embed the aux
+// templates — it only checks category + commitment; validating the aux locks is a
+// follow-up (the aux addresses are fixed and param-free, so this is a constant
+// compare the factory could add later).
+//
+// -----------------------------------------------------------------------------
+// SPIKE ARTIFACT — the NON-MUTUAL creation covenant (modular-test.md §3.7).
+//
+// Main is the plain TokenSubscription(stateCategory) — ONE param, no factoryLock,
+// no create. The factory is a separate, param-bearing covenant that runs once per
+// sub at creation. It takes the commitment as a constructor param (per-sub
+// factory address), embeds main's template, and reconstructs main's lock:
+//
+//   stateCategory = tx.inputs[this.activeInputIndex].outpointTransactionHash  // = P.txid (VM order)
+//   mainHash      = hash256(0x20 ‖ stateCategory ‖ MAIN_TEMPLATE)
+//   mainLock      = 0xaa20 ‖ mainHash ‖ 0x87                                 // P2SH32
+//
+// Canonical-path proof (no mutual needed): fetch P; if P's output 0 is locked to
+// this factory, the factory ran and enforced every creation rule. Anyone can read
+// the carrier's lock — main does not need to participate.
+// =============================================================================
+
+bytes constant MAIN_TEMPLATE = 0x294f00006576c39f766b6376ce5579517e876376c75479887672777b7c8b7c688b686c916675519d777700894c998201799d7601147f757801287f7501147f775279013c7f7501287f77537901447f75013c7f77815479014c7f7501447f7781557901507f75014c7f7781567901547f7501507f7781577901587f7501547f7781587901597f7501587f7781597a01797f7501597f77567900a069557900a069547900a069537900a06978009c5279519c9b69597a597a597a597a597a597a597a597a597a597a5189304f00006576c39f766b6376ce5579876376c85679c8876376c75479887672777b7c8b7c68688b686c916675519d77777752894c77c55379a269c553799455799676537a587996a37658799578597a519501649651a4957800a06300cd0376a9145c797e0288ac7e8800d155798800d352795279949d51cd0376a9145b797e0288ac7e8851d155798851d3789d68557a5379587a9593577a577a547a567a567a567a75567a75567a75567a7553891d00006576c39f766b6376ce537987636ed0937b757c688b686c916675775489155379cd537a885279d17b517e8878d3009d7cd2885155890f5379cd537a885279d17b887cd39d515689185379cd0376a914547a7e0288ac7e885279d17b887cd39d5157890f6e87785379517e879b7c7b527e879b58894c4c537a6576c49f766b6376d176008764765479517e879169765479527e879169765479876378d28277519d67547978588a916978cd0376a91454797e0288ac7e8868687c8b77686c91666d6d51598978009c63c5b175c0c76e008a76cf518a765d798791695a7a785c79528ad08c537958795779005d795d795d7a5d795d7a5d795d7a5b7a5c79538a6d01127a7651a269765a79548a537994a1695979548a527994789400537a00a0637552687601127901147901137901137a01137a5a7a01137a5b7a01137a5d7a01137a011379597a597a7e587a7e577a58807e567a58807e557a54807e547a54807e537a54807e7b51807e7c7e8201799d558a69768b5a7a5979557a568a69765293527900a06376597959795579578a698b68577a597a597a598a696d6d6d75516778519c63537a820120885379827701799d6e879169c0c7527978008a52795279528a75547901147f755279548a577951a2695779a269577952795579587a558a6956798b7b5379577a568a69547a5293727c537a598a77677c529d7c82012088c5b1755279827701799d6e879169c0c7527978008a76cf518a77765d79879169597a785b79528ad08c587a587a587a587a587a587a587a577a5879538a6d77777778548a7894007b00a06375526800006576c49f766b6376d15979517e8763517b757c688b686c9166756376557958795a79558a698b5579548a51a26976557957795879548a568a698b7800a06376547954795479578a698b68677800a06376547954795479578a698b68006576c49f766b63577978d1588a91698b686c916675687b567a547a598a696d6d516868;
+
+int constant COMMITMENT_SIZE = 121;
+int constant SEED = 1;
+bytes constant MUTABLE_NFT = 0x01;
+
+contract Factory(bytes commitment) {
+
+    function create() {
+        require(commitment.length == COMMITMENT_SIZE, "factory: bad commitment size");
+
+        bytes32 stateCategory = tx.inputs[this.activeInputIndex].outpointTransactionHash;
+        bytes32 mainHash = hash256(0x20 + stateCategory + MAIN_TEMPLATE);
+        bytes mainLock = new LockingBytecodeP2SH32(mainHash);
+
+        bytes20 supporterPkh = unsafe_bytes20(commitment.slice(0, 20));
+        int amount = int(commitment.slice(60, 68));
+        bytes32 fundsCategory = unsafe_bytes32(commitment.slice(89, 121));
+        require(amount > 0, "factory: amount must be positive");
+
+        int stateFound = 0;
+        int escrowFound = 0;
+        for (int i = 0; i < tx.outputs.length; i++) {
+            if (tx.outputs[i].tokenCategory == stateCategory + MUTABLE_NFT) {
+                require(tx.outputs[i].lockingBytecode == mainLock, "factory: state out not main-locked");
+                require(tx.outputs[i].nftCommitment == commitment, "factory: state out wrong commitment");
+                stateFound = stateFound + 1;
+            }
+            require(tx.outputs[i].tokenCategory != stateCategory + 0x02, "factory: no minting NFT allowed");
+            if (tx.outputs[i].tokenCategory == fundsCategory) {
+                require(tx.outputs[i].lockingBytecode == mainLock, "factory: escrow out not main-locked");
+                require(tx.outputs[i].tokenAmount >= amount + SEED, "factory: escrow below amount + seed");
+                escrowFound = escrowFound + 1;
+            }
+        }
+        require(stateFound == 1, "factory: expected exactly one state NFT");
+        require(escrowFound == 1, "factory: expected exactly one escrow");
+
+        // The 3 aux NFTs (modular-test.md §3.8): immutable `stateCategory` tokens
+        // with commitments 0x01/0x02/0x03, each present exactly once.
+        int settleAuxFound = 0;
+        int noSettleAuxFound = 0;
+        int migrateCancelAuxFound = 0;
+        for (int i = 0; i < tx.outputs.length; i++) {
+            if (tx.outputs[i].tokenCategory == stateCategory) {
+                bytes auxCommitment = tx.outputs[i].nftCommitment;
+                if (auxCommitment == 0x01) { settleAuxFound = settleAuxFound + 1; }
+                if (auxCommitment == 0x02) { noSettleAuxFound = noSettleAuxFound + 1; }
+                if (auxCommitment == 0x03) { migrateCancelAuxFound = migrateCancelAuxFound + 1; }
+            }
+        }
+        require(settleAuxFound == 1, "factory: expected exactly one settle-aux NFT");
+        require(noSettleAuxFound == 1, "factory: expected exactly one no-settle-aux NFT");
+        require(migrateCancelAuxFound == 1, "factory: expected exactly one migrateCancel-aux NFT");
+
+        bool present = false;
+        for (int i = 0; i < tx.inputs.length; i++) {
+            if (tx.inputs[i].lockingBytecode == new LockingBytecodeP2PKH(supporterPkh)) {
+                present = true;
+            }
+            if (tx.inputs[i].lockingBytecode == new LockingBytecodeP2SH20(supporterPkh)) {
+                present = true;
+            }
+        }
+        require(present, "factory: supporter presence required");
+    }
+}

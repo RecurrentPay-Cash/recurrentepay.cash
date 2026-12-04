@@ -1,0 +1,108 @@
+pragma cashscript ^0.14.0;
+
+// =============================================================================
+// modular-test/no-settle-aux.cash — no-settle-aux (modular-test.md §3.2)
+//
+// Param-free aux for the no-settle governance functions. Pairs with
+// main.noSettle (aux id 2). Owns modify / setPkh / reactivate / scheduleCancel /
+// unscheduleCancel; carries a minimal `cancel` so it can be burned at cancel.
+//
+// The aux checks its own delta + auth and trusts main for the class invariant.
+// =============================================================================
+
+bytes constant AUX_ID = 0x02;
+
+function isPresent(bytes20 pkh) returns (bool) {
+    bool present = false;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].lockingBytecode == new LockingBytecodeP2PKH(pkh)) { present = true; }
+        if (tx.inputs[i].lockingBytecode == new LockingBytecodeP2SH20(pkh)) { present = true; }
+    }
+    return present;
+}
+
+function mainPresent(bytes stateCategory) returns (bool) {
+    bool present = false;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].tokenCategory == stateCategory + 0x01) { present = true; }
+    }
+    require(present, "no-settle-aux: main input required");
+    return true;
+}
+
+function migrateCancelPresent(bytes stateCategory) returns (bool) {
+    bool present = false;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].tokenCategory == stateCategory) {
+            if (tx.inputs[i].nftCommitment == 0x03) { present = true; }
+        }
+    }
+    require(present, "no-settle-aux: migrateCancel-aux required");
+    return true;
+}
+
+// The aux NFT (category + its own id) must be recreated by every governance fn.
+// It is pinned to `idx` (main's state/funds outputs occupy 0 and 1) and must be
+// locked to this same aux address — the aux is param-free, so its lock is fixed.
+function auxRecreated(bytes stateCategory, int idx, bytes32 fundsCategory) returns (bool) {
+    require(tx.outputs[idx].tokenCategory == stateCategory, "no-settle-aux: aux output wrong category");
+    require(tx.outputs[idx].nftCommitment == AUX_ID, "no-settle-aux: aux output wrong id");
+    require(tx.outputs[idx].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode, "no-settle-aux: aux output wrong lock");
+    require(tx.outputs[idx].tokenAmount == 0, "no-settle-aux: aux must not carry fungibles");
+    require(fundsCategory != stateCategory, "no-settle-aux: categories must differ");
+    return true;
+}
+
+contract NoSettleAux() {
+
+    // modify: supporter + supportee presence; main.noSettle wrote the commitment.
+    // The aux is recreated at output 2 (main's state/funds outputs are 0 and 1).
+    function modify(bytes20 supporterPkh, bytes20 supporteePkh, bytes32 fundsCategory) {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(mainPresent(stateCategory), "no-settle-aux: main input required");
+        require(isPresent(supporterPkh) && isPresent(supporteePkh), "no-settle-aux: mutual presence required");
+        require(auxRecreated(stateCategory, 2, fundsCategory), "no-settle-aux: aux must be recreated");
+    }
+
+    // setPkh: exactly one role moves, authorised by its holder.
+    function setPkh(bytes20 currentPkh, bytes32 fundsCategory) {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(mainPresent(stateCategory), "no-settle-aux: main input required");
+        require(isPresent(currentPkh), "no-settle-aux: role presence required");
+        require(auxRecreated(stateCategory, 2, fundsCategory), "no-settle-aux: aux must be recreated");
+    }
+
+    // reactivate: supporter presence; main.noSettle ran (no settle). The escrow
+    // shrinks (main.noSettle's `escrowOut`), and the supportee/service payments
+    // occupy outputs 0/1, so the aux is recreated at `auxIdx` (2 + 2).
+    function reactivate(bytes20 supporterPkh, bytes32 fundsCategory, int auxIdx) {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(mainPresent(stateCategory), "no-settle-aux: main input required");
+        require(isPresent(supporterPkh), "no-settle-aux: supporter presence required");
+        require(auxRecreated(stateCategory, auxIdx, fundsCategory), "no-settle-aux: aux must be recreated");
+    }
+
+    // scheduleCancel / unscheduleCancel: supporter presence; freeze/unfreeze pulls.
+    function scheduleCancel(bytes20 supporterPkh, bytes32 fundsCategory) {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(mainPresent(stateCategory), "no-settle-aux: main input required");
+        require(isPresent(supporterPkh), "no-settle-aux: supporter presence required");
+        require(auxRecreated(stateCategory, 2, fundsCategory), "no-settle-aux: aux must be recreated");
+    }
+
+    function unscheduleCancel(bytes20 supporterPkh, bytes32 fundsCategory) {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(mainPresent(stateCategory), "no-settle-aux: main input required");
+        require(isPresent(supporterPkh), "no-settle-aux: supporter presence required");
+        require(auxRecreated(stateCategory, 2, fundsCategory), "no-settle-aux: aux must be recreated");
+    }
+
+    // minimal cancel: the aux is burned; requires the migrateCancel-aux present.
+    function cancel() {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(migrateCancelPresent(stateCategory), "no-settle-aux: migrateCancel-aux required");
+        for (int i = 0; i < tx.outputs.length; i++) {
+            require(tx.outputs[i].tokenCategory != stateCategory, "no-settle-aux: aux must be burned");
+        }
+    }
+}
