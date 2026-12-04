@@ -214,3 +214,8 @@ first so you know which parts are trustworthy.
 ## License
 
 Released into the public domain under **The Unlicense**. See `LICENSE`.
+
+Third-party dependencies keep their own licenses; the notable one is
+**WizardConnect** (`@wizardconnect/*`), which is **LGPL-3.0-or-later** and is used
+unmodified as an npm dependency (it does not relicense this project). See
+`THIRD_PARTY_NOTICES.md`.

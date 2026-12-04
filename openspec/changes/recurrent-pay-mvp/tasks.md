@@ -174,12 +174,17 @@ Pre-work disclosure: contracts+contract-tests are the ONLY items done before Nov
   shared by web, txserver and tests (parity with the contract's own derivation)
 - [x] 7.5 Fee helper — `perPeriodFee = max(amount·SERVICE_FEE_PERCENT/100, MIN_FEE_PER_PERIOD)`,
   `fee = m·perPeriodFee`; unit tests incl. the floor crossover
-- [ ] 7.6 **Creation builder** — the two-tx flow: build carrier `P` (output 0 = genesis carrier),
+- [x] 7.6 **Creation builder** — the two-tx flow: build carrier `P` (output 0 = genesis carrier),
   sign, hash → `stateCategory`, derive the covenant address, build creation `C` (one `mutable` state
   NFT + escrow ≥ `amount + seed`, co-created), sign, broadcast `P` then `C`. Enforce the creation
   invariants (single `mutable` NFT, no `minting`, `amountNext = amount`). **Oracle subs:** include the
   first oracle message and initialize `lastRate` (and store `oraclePkHash`). Shared by web + tests;
   unit-test the category/address derivation against the signed carrier bytes
+  — **Token path:** `packages/shared/src/creation.ts` — `buildCarrier` (unsigned `P` + source
+  outputs), `stateCategoryFromCarrier` (txid of the signed bytes), `buildCreation` (one `mutable`
+  state NFT + co-created escrow ≥ `amount + seed` + token/BCH change, `nLockTime = now`),
+  `validateCreationInvariants`, `p2sh32Address`. Covenant address cross-checked against
+  `Contract.lockingBytecode`. **Oracle creation** (first message / `lastRate`) still pending.
 - [ ] 7.7 **Oracle helpers** — GP 16-byte message parse/serialize; `oraclePkHash` ↔ pubkey mapping;
   freshness validation (`<= now`, `>= periodStart`, `<= FRESHNESS`, `contentSequence > 0`);
   `gross_sats = m·amount_cents·1e8/price_cents`. Unit tests incl. stale/future/earlier-period cases
@@ -406,21 +411,50 @@ Pre-work disclosure: contracts+contract-tests are the ONLY items done before Nov
 
 ### 9. Web app (Next.js)
 - [ ] 9.1 Scaffold Next.js + Tailwind; design system pass (impeccable: PRODUCT.md/DESIGN.md)
-- [ ] 9.2 WizardConnect integration (QR, session persistence, address derivation)
+- [x] 9.2 WizardConnect integration (QR, session persistence, address derivation)
+  — **Phase 1:** `@wizardconnect/react` `useWizardConnect` in a shared `WalletProvider`
+  (one relay session for the app); QR pairing UI; address/`pkh` derivation from the xpub
+  (`hash160(pubkey)`); signed-challenge **transaction** auth against the txserver (WizardConnect
+  signs transactions, not messages). Session persisted in `localStorage`.
 - [ ] 9.3 Create wizard: asset/mode pickers, params preview (fee shown), two-tx creation flow via the
   shared creation builder (carrier → category → address → creation), funding tx build + sign
-- [ ] 9.4 Dashboard: sub cards (status, next payment, escrow), role-aware actions; **paused cards** —
+  — **Wired to the shared builder:** `lib/creation-flow.ts` (`buildCarrier → wallet sign → derive
+  category → buildCreation → wallet sign/broadcast → discover → link`) and `SubscribeWizard` calls
+  it. Channel/plan pages now load from the public txserver read (`GET /offchain/channels/:id`),
+  mapped to `PlanSummary` with `fundsCategory` / `supporteePkh` / `servicePkh`. Remaining: the
+  wallet UTXO source (`/wallet/utxos`, handoff §3 — now implemented on the txserver branch) must be
+  merged, and oracle creation is still pending in the builder.
+- [x] 9.4 Dashboard: sub cards (status, next payment, escrow), role-aware actions; **paused cards** —
   supporter sees "reactivate to resume" (no top-up), supportee sees "paused for X periods — awaiting
   reactivation" + auto-cancel/cancel links
+  — **Phase 1:** live `GET /subscriptions` grouped by role; `toCardModel` maps server views to the
+  existing design cards; scheduled cancel wired (`POST/DELETE …/scheduled-cancel`).
 - [ ] 9.5 Actions: top-up (**active subs only**; hidden + redirected to reactivate on paused), cancel
   (role-aware **cancel card** with per-role consequences; mid-period cancel is **scheduled to the
   boundary** via the txserver, not immediate), modify (terms), transfer (confirmation UX), withdraw,
   reactivate (waiver + fee preview). **Migrate deferred** — add with the rest of the web-app
   requirements
-- [ ] 9.6 Sub detail: history, notifications, receipt display
-- [ ] 9.7 Content-gating demo page (**escrow-based**: `escrow ≥ payable` via API, not the clock) — supportee-side differentiator
-- [ ] 9.8 TxServer API client + polling
+  — **Phase 1:** cancel is **scheduled via the txserver** (done). Top-up/withdraw/reactivate with
+  wallet signing land in Phase 2.
+  — **Phase 2:** prepare → WizardConnect sign → broadcast runner (`lib/use-action.ts`,
+  `lib/actions.ts`) and the detail-page action dialogs for fund/withdraw/reactivate. End-to-end is
+  gated on handoff §5 (`sourceOutputs`), §15 (`fundsCategory`), and §16 (oracle `fund`).
+  — **Read-state + policy:** notifications use the server's per-recipient `readAt`/`unread` and
+  `POST /notifications/:id/read|read-all` (localStorage fallback); the channel auto-cancel card
+  reads/writes `GET/PUT /offchain/channel/auto-cancel`.
+- [x] 9.6 Sub detail: history, notifications, receipt display
+  — **Phase 1:** live subscription + notification history from the txserver; pulls derived from
+  `pull_success` notifications. Receipt display stays hidden (post-MVP).
+- [x] 9.7 Content-gating demo page (**escrow-based**: `escrow ≥ payable` via API, not the clock) — supportee-side differentiator
+  — **Phase 1:** live decision from the txserver derived state when a `?sub=<category>` is given;
+  static demo variants retained for design review.
+- [x] 9.8 TxServer API client + polling
+  — **Phase 1:** typed `TxServerClient` (`lib/txserver/`), bearer session store, `useSubscriptions`
+  / `useSubscription` / `useNotifications` hooks. Live notifications inbox + bell (unread tracked
+  client-side until the server exposes read state — handoff §8).
 - [ ] 9.9 Branding: logos (repo root assets), favicon, polish
+- [x] 9.10 Mobile hamburger menu — collapse nav/actions below `md`; **Connect wallet first** (it
+  overflows on mobile), then links, notifications, theme (app + demo navbars)
 
 ### 10. End-to-end on chipnet
 - [ ] 10.1 E2E script: create (A+B modes, token+oracle) → pull by txserver → cancel

@@ -14,6 +14,14 @@ This project is released into the public domain under **The Unlicense**. Do not 
 dependencies, or content that is incompatible with public-domain dedication (e.g., copyleft
 GPL code, proprietary assets, or restrictive third-party licenses).
 
+**Exception — WizardConnect (LGPL-3.0-or-later).** WizardConnect is required by the product
+spec (`PRODUCT.md`: the only wallet connection method). It is used as an **unmodified npm
+dependency** and does **not** relicense this project: the app stays Unlicense, while the
+WizardConnect libraries (and any modifications to them) remain LGPL-3.0-or-later. Record every
+such dependency in `THIRD_PARTY_NOTICES.md`. Do not vendor or patch WizardConnect without
+publishing the modified library under LGPL. Any other copyleft dependency needs explicit owner
+approval first.
+
 ## Package Manager
 
 **pnpm** (workspaces monorepo). Always use `pnpm` (`pnpm install`, `pnpm add`, `pnpm run`).

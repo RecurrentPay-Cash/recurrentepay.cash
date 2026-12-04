@@ -2,6 +2,9 @@ node_modules
 initial-planning.md
 openspec/spec-ideas
 .markdownlint.json
+.next
+*.tsbuildinfo
+.env*.local
 .env
 apps/*/.env
 
