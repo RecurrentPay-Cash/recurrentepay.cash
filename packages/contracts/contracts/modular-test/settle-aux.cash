@@ -1,0 +1,76 @@
+pragma cashscript ^0.14.0;
+
+// =============================================================================
+// modular-test/settle-aux.cash — settle-aux (modular-test.md §3.2)
+//
+// Param-free aux for the settle-governance functions. Pairs with
+// main.fundSettle (aux id 1). Owns `withdraw`; carries a minimal `cancel` so it
+// can be burned at cancel.
+//
+// The aux reads its own category (stateCategory) from its input, requires a main
+// input present (the mutable state NFT), validates its own delta + auth, and
+// trusts main for the class invariant + the settle outputs (§2, §3.2).
+// =============================================================================
+
+bytes constant AUX_ID = 0x01;
+
+function isPresent(bytes20 pkh) returns (bool) {
+    bool present = false;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].lockingBytecode == new LockingBytecodeP2PKH(pkh)) { present = true; }
+        if (tx.inputs[i].lockingBytecode == new LockingBytecodeP2SH20(pkh)) { present = true; }
+    }
+    return present;
+}
+
+// A main input is present when the mutable state NFT (stateCategory + 0x01) is
+// an input. The state NFT is locked to main, so spending it runs main.
+function mainPresent(bytes stateCategory) returns (bool) {
+    bool present = false;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].tokenCategory == stateCategory + 0x01) { present = true; }
+    }
+    require(present, "settle-aux: main input required");
+    return true;
+}
+
+// The migrateCancel-aux (aux id 3) is present — required by the minimal cancel.
+function migrateCancelPresent(bytes stateCategory) returns (bool) {
+    bool present = false;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].tokenCategory == stateCategory) {
+            if (tx.inputs[i].nftCommitment == 0x03) { present = true; }
+        }
+    }
+    require(present, "settle-aux: migrateCancel-aux required");
+    return true;
+}
+
+contract SettleAux() {
+
+    // withdraw: main.fundSettle ran; the aux owns the supporter payout. The aux is
+    // recreated at `auxIdx` (the output right after main's state/funds outputs).
+    function withdraw(bytes20 supporterPkh, bytes32 fundsCategory, int payout, int payoutIdx, int auxIdx) {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(mainPresent(stateCategory), "settle-aux: main input required");
+        require(isPresent(supporterPkh), "settle-aux: supporter presence required");
+        require(payout > 0, "settle-aux: nothing to withdraw");
+        require(tx.outputs[payoutIdx].lockingBytecode == new LockingBytecodeP2PKH(supporterPkh), "settle-aux: payout destination");
+        require(tx.outputs[payoutIdx].tokenCategory == fundsCategory, "settle-aux: payout category");
+        require(tx.outputs[payoutIdx].tokenAmount == payout, "settle-aux: payout amount");
+        // recreate the aux NFT (same category + id), locked to this same aux.
+        require(tx.outputs[auxIdx].tokenCategory == stateCategory, "settle-aux: aux output wrong category");
+        require(tx.outputs[auxIdx].nftCommitment == AUX_ID, "settle-aux: aux output wrong id");
+        require(tx.outputs[auxIdx].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode, "settle-aux: aux output wrong lock");
+        require(tx.outputs[auxIdx].tokenAmount == 0, "settle-aux: aux must not carry fungibles");
+    }
+
+    // minimal cancel: the aux is burned; requires the migrateCancel-aux present.
+    function cancel() {
+        bytes stateCategory = tx.inputs[this.activeInputIndex].tokenCategory;
+        require(migrateCancelPresent(stateCategory), "settle-aux: migrateCancel-aux required");
+        for (int i = 0; i < tx.outputs.length; i++) {
+            require(tx.outputs[i].tokenCategory != stateCategory, "settle-aux: aux must be burned");
+        }
+    }
+}

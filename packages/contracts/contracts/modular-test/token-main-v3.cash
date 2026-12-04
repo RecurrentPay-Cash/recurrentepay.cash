@@ -1,0 +1,503 @@
+pragma cashscript ^0.14.0;
+
+// =============================================================================
+// RecurrentPay.Cash — modular-test/token-main-v3.cash
+//
+// SPIKE ARTIFACT — main v2 (non-mutual, §3.7) + an **aux-tolerant tail**.
+//
+// v3 is byte-for-byte v2 except for `tailOk`: it allows the immutable aux NFTs
+// (capability `none`, category == `stateCategory`) to sit in the cleanup tail,
+// so a governance tx can carry the aux UTXOs alongside main. The state NFT
+// (`stateCategory + 0x01`) and the minting NFT (`stateCategory + 0x02`) are still
+// rejected — the state NFT must never be routed out.
+//
+// TRUST SEAM (modular-test.md §6.7): main cannot know the aux addresses (embedding
+// them would tax every spend, including the hot path), so it trusts the aux
+// scripts to validate themselves. Main still validates the class invariant; the
+// aux validates its own delta + auth. See `REPORT.md` § "Rare functions".
+//
+// It exists solely to measure whether a main/aux split shrinks the hot-path
+// transactions; it is NOT a production contract. See `modular-test.md` §4 and
+// `openspec/changes/modularity-spike/`.
+//
+// Sources of truth (SDD):
+//   openspec/changes/modularity-spike/proposal.md
+//   openspec/changes/modularity-spike/design.md
+//   openspec/changes/modularity-spike/specs/contract-modularity/spec.md
+//   openspec/changes/recurrent-pay-mvp/design.md
+//       § Contract State Model
+//       § Functions — gate → settle → delta
+//       § Settlement semantics (m-period catch-up)
+//       § Arrears, pause and reactivation
+//       § Security Notes
+//
+// -----------------------------------------------------------------------------
+// MODEL (Nov 16–17 revision)
+//
+// A token subscription is a covenant made of TWO UTXOs, both locked by this same
+// contract (same constructor args):
+//
+//   * state UTXO — one MUTABLE NFT of `stateCategory`; its commitment carries the
+//                  whole subscription state (121 bytes, layout below).
+//   * escrow UTXO — fungible tokens of `fundsCategory` (the subscription asset).
+//
+// The escrow is identified by CO-CREATION: it is the funds-category input whose
+// `outpointTransactionHash` equals the state NFT input's (they were created in the
+// same genesis transaction). This stops a stray funds UTXO (different txid) from
+// posing as escrow. The settlement balance is the ESCROW ONLY, never `totalIn`.
+//
+// The covenant always holds at least ONE unit — the SEED — supplied by the
+// supporter at creation (`amount + seed`), retained for the sub's life, refunded
+// at `cancel`. `spendable = escrow − SEED`. This makes co-creation unconditional:
+// a 0-unit token output is not a token UTXO, so without the seed "the escrow
+// exists" would have an empty-escrow hole.
+//
+// -----------------------------------------------------------------------------
+// COMMITMENT LAYOUT — 121 bytes (network limit: 128)
+//
+//   0..20    supporterPkh    bytes20
+//   20..40   supporteePkh    bytes20
+//   40..60   servicePkh      bytes20
+//   60..68   amount          int, 8 B LE — token base units
+//   68..76   amountNext      int, 8 B LE
+//   76..80   period          int, 4 B LE — seconds
+//   80..84   periodNext      int, 4 B LE
+//   84..88   lastPeriodTime  int, 4 B LE — unix seconds
+//   88..89   mode            int, 1 B    — 0 = A (pay-then-use), 1 = B (lock-then-use)
+//   89..121  fundsCategory   bytes32
+//
+// `amount`/`period` are the rate of the period that just ended; `amountNext`/
+// `periodNext` are the rate for the upcoming period. "Always-replace": `pull`
+// promotes them unconditionally, no sentinel, no branch.
+//
+// Epoch note: `lastPeriodTime` is stored in 4 bytes, so OP_NUM2BIN caps it at
+// 2^31 − 1 (2038-01-19). Ample for the MVP; flagged for the v2 commitment layout.
+//
+// -----------------------------------------------------------------------------
+// OUTPUT LAYOUT — fixed indices, `m = 0` shifts later outputs down
+//
+//   pull:      0 supportee (gross − fee), 1 service (fee), 2 state, 3 funds (escrow − gross)
+//   fund:      0 state, 1 funds (totalIn)
+//
+// Any further output (BCH change, typically) is allowed but must carry no token,
+// except a foreign-category token routed to the supporter (see `tailOk`).
+//
+// -----------------------------------------------------------------------------
+// AUTHORISATION — `presence-always`, no signatures
+//
+// `pull` and `fund` are both permissionless, so neither calls `isPresent`; that
+// helper is dropped from this fast path (the monolith keeps it for the rare,
+// authorised functions). Standard wallets sign their own inputs, so no `checkSig`
+// and no public-key reveal are needed.
+//
+// TIME — CashScript's `tx.time` may only appear inside `require(tx.time >= …)`;
+// the readable form is `tx.locktime`, used by the arithmetic below. Transactions
+// must carry the current unix time in nLocktime; the compiler injects the
+// non-final-sequence guard that makes that binding effective.
+// =============================================================================
+
+int constant COMMITMENT_SIZE = 121;
+bytes constant MUTABLE_NFT = 0x01;
+
+// The 1-unit seed: always retained so the escrow UTXO always exists.
+int constant SEED = 1;
+// Service fee: a percent (divisor /100), charged per period paid.
+int constant SERVICE_FEE_PERCENT = 1;
+// Token floor: at least this many base units per period paid.
+int constant MIN_FEE_PER_PERIOD = 1;
+
+// -----------------------------------------------------------------------------
+// Commitment codec
+// -----------------------------------------------------------------------------
+
+function readState(bytes commitment) returns (
+    bytes20, bytes20, bytes20, int, int, int, int, int, int, bytes32
+) {
+    require(commitment.length == COMMITMENT_SIZE, "state: bad commitment size");
+    bytes20 supporterPkh = unsafe_bytes20(commitment.slice(0, 20));
+    bytes20 supporteePkh = unsafe_bytes20(commitment.slice(20, 40));
+    bytes20 servicePkh = unsafe_bytes20(commitment.slice(40, 60));
+    int amount = int(commitment.slice(60, 68));
+    int amountNext = int(commitment.slice(68, 76));
+    int period = int(commitment.slice(76, 80));
+    int periodNext = int(commitment.slice(80, 84));
+    int lastPeriodTime = int(commitment.slice(84, 88));
+    int mode = int(commitment.slice(88, 89));
+    bytes32 fundsCategory = unsafe_bytes32(commitment.slice(89, 121));
+    require(amount > 0, "state: amount must be positive");
+    require(amountNext > 0, "state: amountNext must be positive");
+    require(period > 0, "state: period must be positive");
+    require(periodNext > 0, "state: periodNext must be positive");
+    require(mode == 0 || mode == 1, "state: invalid mode");
+    return supporterPkh, supporteePkh, servicePkh, amount, amountNext, period,
+        periodNext, lastPeriodTime, mode, fundsCategory;
+}
+
+function writeState(
+    bytes20 supporterPkh, bytes20 supporteePkh, bytes20 servicePkh,
+    int amount, int amountNext, int period, int periodNext,
+    int lastPeriodTime, int mode, bytes32 fundsCategory
+) returns (bytes) {
+    bytes commitment = supporterPkh + supporteePkh + servicePkh
+        + toPaddedBytes(amount, 8) + toPaddedBytes(amountNext, 8)
+        + toPaddedBytes(period, 4) + toPaddedBytes(periodNext, 4)
+        + toPaddedBytes(lastPeriodTime, 4) + toPaddedBytes(mode, 1)
+        + fundsCategory;
+    require(commitment.length == COMMITMENT_SIZE, "state: bad commitment size");
+    return commitment;
+}
+
+// -----------------------------------------------------------------------------
+// Covenant accounting
+// -----------------------------------------------------------------------------
+
+// Index of the single input carrying the mutable state NFT — and it must itself
+// be locked by this covenant. That combination is what stops a decoy state UTXO
+// (a rogue NFT holding a forged commitment, minted by whoever owns the state
+// category's minting NFT) from being used to drain a live covenant.
+function stateInputIndex(bytes32 stateCategory, bytes contractLock) returns (int) {
+    int found = -1;
+    int count = 0;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].tokenCategory == stateCategory + MUTABLE_NFT) {
+            require(tx.inputs[i].lockingBytecode == contractLock, "state: input not owned by the covenant");
+            found = i;
+            count = count + 1;
+        }
+    }
+    require(count == 1, "state: expected exactly one state input");
+    return found;
+}
+
+// The escrow is the funds-category input CO-CREATED with the state NFT: it shares
+// the state input's `outpointTransactionHash`. A stray funds UTXO (different txid)
+// can never satisfy this, so it can never pose as escrow. It must ALSO be locked by
+// this covenant (mirroring `stateInputIndex`): a co-created escrow locked to a
+// different script would otherwise produce an unusable sub whose funds the covenant
+// can never spend. Every function requires the escrow as an input — a function that
+// recreates or burns the covenant without spending the escrow would silently demote
+// it to a stray.
+function escrowInputIndex(int stateIdx, bytes32 fundsCategory, bytes contractLock) returns (int) {
+    int found = -1;
+    int count = 0;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].tokenCategory == fundsCategory) {
+            if (tx.inputs[i].outpointTransactionHash == tx.inputs[stateIdx].outpointTransactionHash) {
+                require(tx.inputs[i].lockingBytecode == contractLock, "escrow: input not owned by the covenant");
+                found = i;
+                count = count + 1;
+            }
+        }
+    }
+    require(count == 1, "escrow: missing co-created escrow input");
+    return found;
+}
+
+// Total fungible balance of `category` brought into the transaction: the
+// covenant's own funds UTXO plus anything a party contributes in the same
+// transaction. Used to absorb strays (`fund`). NEVER used as the settlement
+// balance — that is the escrow alone.
+function totalIn(bytes32 category) returns (int) {
+    int total = 0;
+    for (int i = 0; i < tx.inputs.length; i++) {
+        if (tx.inputs[i].tokenCategory == category) {
+            total = total + tx.inputs[i].tokenAmount;
+        }
+    }
+    return total;
+}
+
+// True when a raw `tokenCategory` introspection value names `category` under any
+// NFT capability (none / mutable / minting).
+function isCategoryOf(bytes32 category, bytes tokenCategory) returns (bool) {
+    return tokenCategory == category
+        || tokenCategory == category + 0x01
+        || tokenCategory == category + 0x02;
+}
+
+// -----------------------------------------------------------------------------
+// Service fee (design.md § Architecture Decisions — service fee)
+//
+//   perPeriodFee(x) = max(x · SERVICE_FEE_PERCENT / 100, MIN_FEE_PER_PERIOD)
+//
+// A split INSIDE the payout: the pre-settle entitlement (`owedPreSettle =
+// amount · (n + mode)`) is untouched, so an off-by-one in the fee can misprice a
+// payment but cannot strand earned funds.
+// -----------------------------------------------------------------------------
+
+function perPeriodFee(int x) returns (int) {
+    int percentage = x * SERVICE_FEE_PERCENT / 100;
+    return max(percentage, MIN_FEE_PER_PERIOD);
+}
+
+// -----------------------------------------------------------------------------
+// Shared settlement core (design.md § Functions — gate → settle → delta)
+//
+//   n = truncate((tx.locktime − lastPeriodTime) / period)   elapsed periods
+//   m = min(n, floor(spendable / amount))                   periods the escrow covers
+//   gross = m · amount                                      paid to the supportee
+//   fee   = m · perPeriodFee(amount)                        routed to servicePkh
+//   lastPeriodTime += m · period                            advance by periods PAID
+//   amount = amountNext, period = periodNext                always-replace terms
+//
+// `settle()` NEVER forgives arrears — advancing by `m` (never by `n`) leaves
+// n' = n − m visible to everyone. It never recreates the covenant, burns the
+// NFT, refunds or swaps assets; those are each caller's delta.
+//
+// With m = 0 the settlement is a no-op: nothing is paid and the clock does not
+// move, so an underfunded subscription can never advance its own clock.
+// -----------------------------------------------------------------------------
+
+function settle(
+    bytes20 supporteePkh, bytes20 servicePkh, int amount, int amountNext,
+    int period, int periodNext, int lastPeriodTime, int spendable,
+    bytes32 fundsCategory
+) returns (int, int, int, int, int, int) {
+    require(tx.locktime >= lastPeriodTime, "settle: locktime is before the anchor");
+    int n = (tx.locktime - lastPeriodTime) / period;
+    int m = min(n, spendable / amount);
+    int gross = m * amount;
+    int fee = m * perPeriodFee(amount);
+    if (gross > 0) {
+        require(tx.outputs[0].lockingBytecode == new LockingBytecodeP2PKH(supporteePkh), "settle: supportee payment destination");
+        require(tx.outputs[0].tokenCategory == fundsCategory, "settle: supportee payment category");
+        require(tx.outputs[0].tokenAmount == gross - fee, "settle: supportee payment amount");
+        require(tx.outputs[1].lockingBytecode == new LockingBytecodeP2PKH(servicePkh), "settle: service payment destination");
+        require(tx.outputs[1].tokenCategory == fundsCategory, "settle: service payment category");
+        require(tx.outputs[1].tokenAmount == fee, "settle: service payment amount");
+    }
+    return lastPeriodTime + m * period, amountNext, periodNext, gross, n, m;
+}
+
+// -----------------------------------------------------------------------------
+// Output constraints
+// -----------------------------------------------------------------------------
+
+function stateOk(int idx, bytes contractLock, bytes32 stateCategory, bytes commitment) returns (bool) {
+    require(tx.outputs[idx].lockingBytecode == contractLock, "state out: wrong lock");
+    require(tx.outputs[idx].tokenCategory == stateCategory + MUTABLE_NFT, "state out: wrong category");
+    require(tx.outputs[idx].tokenAmount == 0, "state out: must not carry fungibles");
+    require(tx.outputs[idx].nftCommitment == commitment, "state out: wrong commitment");
+    return true;
+}
+
+function fundsOk(int idx, bytes contractLock, bytes32 fundsCategory, int amount) returns (bool) {
+    require(tx.outputs[idx].lockingBytecode == contractLock, "funds out: wrong lock");
+    require(tx.outputs[idx].tokenCategory == fundsCategory, "funds out: wrong category");
+    require(tx.outputs[idx].tokenAmount == amount, "funds out: wrong amount");
+    return true;
+}
+
+function paymentOk(int idx, bytes20 pkh, bytes32 fundsCategory, int amount) returns (bool) {
+    require(tx.outputs[idx].lockingBytecode == new LockingBytecodeP2PKH(pkh), "payment: wrong destination");
+    require(tx.outputs[idx].tokenCategory == fundsCategory, "payment: wrong category");
+    require(tx.outputs[idx].tokenAmount == amount, "payment: wrong amount");
+    return true;
+}
+
+// Foreign-token cleanup (design.md § Security Notes — stranded funds and foreign
+// tokens). Outputs past the ones the contract mandates may exist (a BCH change
+// output, typically), but they must not carry the state or funds category. A
+// token of any OTHER category is allowed only when routed to `supporterPkh`, so a
+// mis-sent token can be cleared instead of dying with the NFT.
+//
+// AUX NFT PASSTHROUGH (v3): an immutable aux NFT (capability `none`) has
+// `tokenCategory == stateCategory` — exactly 32 bytes, no capability byte. It is
+// allowed in the tail so a governance tx can carry the aux UTXOs alongside main.
+// The state NFT (`stateCategory + 0x01`) and the minting NFT (`stateCategory +
+// 0x02`) are still rejected: the state NFT must never be routed out. Main cannot
+// know the aux addresses (that would bloat every spend), so it trusts the aux
+// scripts to validate themselves — the documented trust seam (§6.7).
+function tailOk(int fromIndex, bytes32 fundsCategory, bytes32 stateCategory, bytes20 supporterPkh) returns (bool) {
+    for (int i = fromIndex; i < tx.outputs.length; i++) {
+        bytes cat = tx.outputs[i].tokenCategory;
+        if (cat != 0x) {
+            require(cat != stateCategory + 0x01, "tail: state NFT must not be routed out");
+            require(cat != stateCategory + 0x02, "tail: minting NFT must not be routed out");
+            if (cat == stateCategory) {
+                // An immutable aux NFT (id in the commitment) may pass through to
+                // its own param-free aux address. A *downgraded* state NFT also
+                // has cat == stateCategory, but carries the 121-byte commitment —
+                // so requiring a 1-byte commitment rejects it (no minting NFT
+                // exists, so no other 1-byte-commitment NFT of the category can
+                // be created). The aux scripts validate themselves (trust seam).
+                require(tx.outputs[i].nftCommitment.length == 1, "tail: aux NFT must carry an aux id");
+            } else {
+                require(!isCategoryOf(fundsCategory, cat), "tail: funds category must not be in the tail");
+                require(tx.outputs[i].lockingBytecode == new LockingBytecodeP2PKH(supporterPkh), "tail: foreign token must go to the supporter");
+            }
+        }
+    }
+    return true;
+}
+
+// =============================================================================
+// Fast path — the two permissionless functions, byte-for-byte the monolith's
+// =============================================================================
+
+// =============================================================================
+// Non-mutual main v2 (modular-test.md §3.7)
+//
+// The four entry points of the modular design, split by *whether `settle` runs*
+// and *whether the same-category escrow is recreated*:
+//
+//   fundSettle    settle yes, escrow recreated  — pull, fund
+//   noSettle      settle no,  escrow recreated  — modify, setPkh, reactivate
+//   migrateCancel settle yes, escrow NOT recreated — migrate, cancel
+//   create        (minimal: carrier presence)   — creation
+//
+// KEY MODELLING FACT: in CashScript (P2SH) the ENTIRE contract bytecode is the
+// redeem script that rides in every spend's scriptSig — the function selector
+// picks a branch, it does not shrink the script. So adding functions makes EVERY
+// spend bigger. This variant exists to measure how the four-function main's
+// pull/fund txs compare to the one-function (`fundSettle`) and two-function
+// (`pull`+`fund`) mains.
+// =============================================================================
+
+contract TokenSubscription(bytes32 stateCategory) {
+
+    // -------------------------------------------------------------------------
+    // fundSettle — settle (no-op when m = 0), then recreate the escrow with
+    // `escrowOut`. Serves pull/fund (escrowOut = totalIn − gross, no aux) and
+    // withdraw (escrowOut = retained, settle-aux).
+    //
+    // v3 adds `escrowOut`: withdraw pays the supporter a payout, so the escrow is
+    // not necessarily `totalIn − gross`. Main bounds it
+    // (`SEED ≤ escrowOut ≤ totalIn − gross`); the remainder
+    // (`totalIn − gross − escrowOut`) is the withdraw payout, which the tail
+    // routes to the supporter (the settle-aux validates it — trust seam).
+    // -------------------------------------------------------------------------
+    function fundSettle(int escrowOut) {
+        bytes contractLock = tx.inputs[this.activeInputIndex].lockingBytecode;
+        int stateIdx = stateInputIndex(stateCategory, contractLock);
+        (
+            bytes20 supporterPkh, bytes20 supporteePkh, bytes20 servicePkh,
+            int amount, int amountNext, int period, int periodNext,
+            int lastPeriodTime, int mode, bytes32 fundsCat
+        ) = readState(tx.inputs[stateIdx].nftCommitment);
+        require(fundsCat != stateCategory, "fundSettle: categories must differ");
+        int escrowIdx = escrowInputIndex(stateIdx, fundsCat, contractLock);
+
+        int escrow = tx.inputs[escrowIdx].tokenAmount;
+        int spendable = escrow - SEED;
+        int newLastPeriodTime = lastPeriodTime;
+        int newAmount = amount;
+        int newPeriod = period;
+        int gross = 0;
+        (
+            newLastPeriodTime, newAmount, newPeriod, gross, int unused n, int unused m
+        ) = settle(supporteePkh, servicePkh, amount, amountNext, period, periodNext, lastPeriodTime, spendable, fundsCat);
+
+        int newEscrow = escrowOut;
+        require(newEscrow >= SEED, "fundSettle: seed must be retained");
+        require(newEscrow <= totalIn(fundsCat) - gross, "fundSettle: escrow out exceeds the remainder");
+
+        // The remainder after the settle and the escrow is the withdraw payout,
+        // which main routes to the supporter (the settle-aux validates it).
+        int payout = totalIn(fundsCat) - gross - newEscrow;
+
+        int idx = 0;
+        if (gross > 0) {
+            idx = 2;
+        }
+        require(stateOk(idx, contractLock, stateCategory, writeState(
+            supporterPkh, supporteePkh, servicePkh, newAmount, amountNext,
+            newPeriod, periodNext, newLastPeriodTime, mode, fundsCat
+        )), "fundSettle: bad state output");
+        require(fundsOk(idx + 1, contractLock, fundsCat, newEscrow), "fundSettle: bad funds output");
+        idx = idx + 2;
+        if (payout > 0) {
+            require(paymentOk(idx, supporterPkh, fundsCat, payout), "fundSettle: bad payout output");
+            idx = idx + 1;
+        }
+        require(tailOk(idx, fundsCat, stateCategory, supporterPkh), "fundSettle: extra outputs");
+    }
+
+    // -------------------------------------------------------------------------
+    // noSettle — no settlement, clock untouched; write the passed commitment and
+    // recreate the escrow with `escrowOut` at `stateIdx`. Serves modify / setPkh /
+    // reactivate.
+    //
+    // v3 adds `escrowOut` and `stateIdx`: reactivate pays the supportee/service
+    // first (outputs 0/1) and shrinks the escrow, so its state/funds outputs sit
+    // at index 2/3. modify/setPkh pass `stateIdx = 0`. Main bounds the escrow
+    // (`SEED ≤ escrowOut ≤ totalIn`); the leading payments are left to the aux to
+    // validate (the documented trust seam).
+    // -------------------------------------------------------------------------
+    function noSettle(bytes newCommitment, bytes32 fundsCat, int escrowOut, int outIdx) {
+        require(newCommitment.length == COMMITMENT_SIZE, "noSettle: bad commitment size");
+        require(fundsCat != stateCategory, "noSettle: categories must differ");
+        bytes contractLock = tx.inputs[this.activeInputIndex].lockingBytecode;
+        int stateIdx = stateInputIndex(stateCategory, contractLock);
+        int unused escrowIdx = escrowInputIndex(stateIdx, fundsCat, contractLock);
+        bytes20 supporterPkh = unsafe_bytes20(newCommitment.slice(0, 20));
+        int total = totalIn(fundsCat);
+        require(escrowOut >= SEED, "noSettle: seed must be retained");
+        require(escrowOut <= total, "noSettle: escrow out exceeds total in");
+        require(stateOk(outIdx, contractLock, stateCategory, newCommitment), "noSettle: bad state output");
+        require(fundsOk(outIdx + 1, contractLock, fundsCat, escrowOut), "noSettle: bad funds output");
+        require(tailOk(outIdx + 2, fundsCat, stateCategory, supporterPkh), "noSettle: extra outputs");
+    }
+
+    // -------------------------------------------------------------------------
+    // migrateCancel — settle runs; the same-category escrow is NOT recreated.
+    // Main distinguishes the two paths by OUTPUT SHAPE: the state NFT is
+    // recreated (migrate ⇒ a new-category escrow out) or burned (cancel ⇒ a
+    // refund out). Serves migrate / cancel.
+    // -------------------------------------------------------------------------
+    function migrateCancel(bytes32 newFundsCategory, bytes newCommitment) {
+        require(newCommitment.length == COMMITMENT_SIZE, "migrateCancel: bad commitment size");
+        require(newFundsCategory != stateCategory, "migrateCancel: new category is the state category");
+        bytes contractLock = tx.inputs[this.activeInputIndex].lockingBytecode;
+        int stateIdx = stateInputIndex(stateCategory, contractLock);
+        (
+            bytes20 supporterPkh, bytes20 supporteePkh, bytes20 servicePkh,
+            int amount, int amountNext, int period, int periodNext,
+            int lastPeriodTime, int unused mode, bytes32 fundsCat
+        ) = readState(tx.inputs[stateIdx].nftCommitment);
+        require(fundsCat != stateCategory, "migrateCancel: old categories must differ");
+        int escrowIdx = escrowInputIndex(stateIdx, fundsCat, contractLock);
+
+        int escrow = tx.inputs[escrowIdx].tokenAmount;
+        int spendable = escrow - SEED;
+        (
+            int unused anchor, int unused na, int unused np, int gross, int unused n, int unused m
+        ) = settle(supporteePkh, servicePkh, amount, amountNext, period, periodNext, lastPeriodTime, spendable, fundsCat);
+
+        int oldRemainder = totalIn(fundsCat) - gross;
+        int idx = 0;
+        if (gross > 0) {
+            idx = 2;
+        }
+
+        bool recreated = false;
+        for (int i = 0; i < tx.outputs.length; i++) {
+            if (tx.outputs[i].tokenCategory == stateCategory + MUTABLE_NFT) {
+                recreated = true;
+            }
+        }
+        if (recreated) {
+            // migrate: state, new-category escrow, old-asset remainder (the
+            // monolith `migrate` layout).
+            require(stateOk(idx, contractLock, stateCategory, newCommitment), "migrateCancel: bad state output");
+            idx = idx + 1;
+            require(totalIn(newFundsCategory) >= SEED, "migrateCancel: new escrow must hold the seed");
+            require(fundsOk(idx, contractLock, newFundsCategory, totalIn(newFundsCategory)), "migrateCancel: bad new escrow");
+            idx = idx + 1;
+            if (oldRemainder > 0) {
+                require(paymentOk(idx, supporterPkh, fundsCat, oldRemainder), "migrateCancel: bad old-asset output");
+                idx = idx + 1;
+            }
+        } else {
+            // cancel: refund the remainder, burn the state NFT.
+            if (oldRemainder > 0) {
+                require(paymentOk(idx, supporterPkh, fundsCat, oldRemainder), "migrateCancel: bad refund output");
+                idx = idx + 1;
+            }
+            for (int i = 0; i < tx.outputs.length; i++) {
+                require(!isCategoryOf(stateCategory, tx.outputs[i].tokenCategory), "migrateCancel: state NFT must be burned");
+            }
+        }
+        require(tailOk(idx, fundsCat, stateCategory, supporterPkh), "migrateCancel: extra outputs");
+    }
+}
