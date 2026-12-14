@@ -4,7 +4,8 @@
 The txserver is the off-chain half of RecurrentPay.Cash: a NestJS service that watches active
 subscription covenants, executes due `pull`s (with m-period catch-up delegated to the contract),
 keeps derived subscription state in Postgres, notifies parties, and exposes an authenticated REST
-API for the web app. The chain is the source of truth; every stored status is a cache recomputed
+API for the web app (reads, coordination, and relay of client-signed txs — it does not build user
+actions). The chain is the source of truth; every stored status is a cache recomputed
 each cycle. Created by archiving change txserver-mvp.
 
 ## Requirements
@@ -114,15 +115,20 @@ public key when fetching and validating messages (the full pubkey is passed as a
 commitment carries only the hash).
 
 The txserver SHALL build **with** a fresh oracle message:
-- `pull`, `reactivate`, mutual `migrate`, `withdraw` — these settle at the **current** oracle.
+- `pull` (autonomous) — settles at the **current** oracle.
 
 The txserver SHALL build **without** an oracle message (the contract prices at the stored
 `lastRate`):
-- `cancel` (any present party), service `migrate`.
+- `cancel` (any present party), service `migrate` (dead-oracle recovery).
+
+User-driven oracle actions (`withdraw`, `reactivate`, mutual `migrate`) are **built and broadcast
+by the web app** (see web-app spec § App-side build, sign and broadcast); their oracle message is
+fetched and verified client-side. The txserver only relays a client-signed tx for these (verified
+against the current state outpoint, then broadcast — never re-signed).
 
 #### Scenario: Oracle fetch failure degrades safely
 - **GIVEN** the oracle API is unreachable
-- **WHEN** a `pull` (or `reactivate`, mutual `migrate`, `withdraw`) would be due
+- **WHEN** a `pull` would be due
 - **THEN** the txserver skips the oracle-priced transaction, marks the subscription degraded, and
   retries next cycle (no partial or stale-oracle transactions)
 
@@ -203,12 +209,12 @@ due / canceled), next-payment estimate, and notification history.
 
 For oracle (BCH) subscriptions it SHALL additionally store:
 - `oraclePkHash` (20 B) and the **mapped** oracle pubkey (the commitment carries only the hash, so
-  the txserver resolves the pubkey and passes it as an unlock arg);
+  the txserver resolves the pubkey and validates the messages it fetches for `pull`);
 - `lastRate` (cents/BCH, uint32) — **read from commitment field 11** (oracle contract only). It is
-  written **on-chain** by every oracle-priced settle (`pull`, `reactivate`, mutual `migrate`,
-  `withdraw`) and by the creation tx; it is **read, never written** by `cancel` and service
-  `migrate` (their rate source). The txserver caches it as derived state, but the commitment is the
-  source of truth.
+  written **on-chain** by every oracle-priced settle (`pull`, plus the app-side `reactivate`,
+  mutual `migrate`, `withdraw`) and by the creation tx; it is **read, never written** by `cancel`
+  and service `migrate` (their rate source). The txserver caches it as derived state, but the
+  commitment is the source of truth.
 
 #### Scenario: Status is derived, never authoritative
 - **GIVEN** any stored status
@@ -272,8 +278,8 @@ redeployment or manual reconfiguration.
 
 ### Requirement: Platform authorization (service address)
 The txserver SHALL hold the **platform service key** and use the **service address** (`servicePkh`)
-as its presence input when it must broadcast a transaction requiring authorization (a `cancel` or
-a `pull` on behalf of a party). Presence auth accepts `p2pkh(H)` **or** `p2sh20(H)`, so the
+as its presence input when it must broadcast a transaction requiring authorization (a `cancel`, a
+`pull`, or the service-mode `migrate`). Presence auth accepts `p2pkh(H)` **or** `p2sh20(H)`, so the
 txserver SHALL include an input spending the service address (P2PKH, or P2SH20 for a platform
 multisig) in every transaction it authorizes. The service key SHALL live only in environment/secret
 configuration (never the repo), and this dependency SHALL be disclosed in the product docs (the
@@ -431,12 +437,16 @@ The txserver SHALL compute and expose, per subscription, the number of periods t
 
 ### Requirement: Mutual-consent relay (modify / migrate)
 `modify` and `migrate` require **both parties present in one transaction**. The txserver SHALL
-relay this: store a pending proposal (off-chain-data spec § Mutual-consent proposal), notify the
-counterparty, track signatures, and broadcast once both parties' presence inputs are assembled.
-The txserver SHALL **rebuild the transaction at signing time** — never hold raw signed bytes — for
-the same reason as the scheduled cancel: a pre-signed tx is invalidated by any intervening covenant
-spend. A proposal SHALL be **void** if the subscription is spent or terminated by anything else
-first.
+relay the **coordination** of this: store a pending proposal (off-chain-data spec §
+Mutual-consent proposal), notify the counterparty, and track its status through to broadcast.
+
+The txserver SHALL NOT build or sign a user action. Its covenant-write surface SHALL be limited to
+(a) the autonomous actions it broadcasts itself (pull, scheduled cancel, auto-cancel, service
+`migrate`) and (b) **relay** routes that accept a **client-signed** tx, verify it (must spend the
+current state outpoint), and broadcast it — never re-signing and never returning an unsigned tx to
+a client. There SHALL be no `prepare/*` endpoint.
+
+A proposal SHALL be **void** if the subscription is spent or terminated by anything else first.
 
 The txserver SHALL define and enforce:
 - **Fee payer:** the **initiator** pays the transaction fee (they build and first-sign the tx).
@@ -446,16 +456,16 @@ The txserver SHALL define and enforce:
   signs.
 
 #### Scenario: Proposal relayed and broadcast
-- **GIVEN** an initiator who proposes new terms and signs their input
+- **GIVEN** an initiator who proposes new terms
 - **WHEN** the txserver stores the proposal and notifies the counterparty
-- **THEN** the counterparty reviews the terms, adds their input and signs, and the txserver
-  rebuilds and broadcasts the tx, notifying both parties
+- **THEN** the counterparty reviews the terms in the app, both parties sign client-side, and the
+  client-signed tx is relayed (verified + broadcast) through the proposal's broadcast route
 
-#### Scenario: Stale proposal is rebuilt, not replayed
+#### Scenario: Stale proposal is not replayed
 - **GIVEN** a pending proposal and an intervening covenant spend
 - **WHEN** the counterparty signs
-- **THEN** the txserver rebuilds the tx against the current outpoints (stored bytes would be
-  invalid), and the proposal is `void` if the sub is already terminated
+- **THEN** the relay rejects a tx that no longer spends the current state outpoint, and the
+  proposal is `void` if the sub is already terminated
 
 #### Scenario: Expiry and revocation
 - **GIVEN** a pending proposal
@@ -474,12 +484,18 @@ filter matrix is post-MVP.
 ### Requirement: API for web app
 The txserver SHALL expose a REST API for the web app: list subscriptions by party
 (supporter/supportee/service), subscription detail (terms, status, next payment, history),
-arrears (`n'`), notification log access, and auto-cancel policy configuration.
+arrears (`n'`), pull history, notification log access, auto-cancel policy configuration, the
+off-chain channel/plan management surface, the discovery hook, the mutual-consent proposal
+endpoints, and the **relay** routes (`*/broadcast`, `oracle-migrate`) for client-signed txs.
+
+The txserver SHALL NOT expose transaction **building** for user actions: no `prepare/*` route, no
+unsigned-tx export, no server-side fee estimate, and no party key. The web app builds, signs, and
+broadcasts user actions itself (web-app spec § App-side build, sign and broadcast).
 
 Requests that mutate state or reveal a party's subscriptions (schedule/revoke a cancel, set the
-auto-cancel policy, read notifications) SHALL be **authenticated**: the caller proves control of a
-party pkh (wallet signature over a server-issued challenge, or a session issued after WizardConnect
-connection). Read endpoints SHALL be scoped to the authenticated pkh.
+auto-cancel policy, read notifications, every relay route) SHALL be **authenticated**: the caller
+proves control of a party pkh (wallet signature over a server-issued challenge, or a session issued
+after WizardConnect connection). Read endpoints SHALL be scoped to the authenticated pkh.
 
 #### Scenario: Dashboard query
 - **GIVEN** a connected wallet (pkh)
@@ -487,10 +503,10 @@ connection). Read endpoints SHALL be scoped to the authenticated pkh.
 - **THEN** the API returns active and historical subs with derived status and next-payment info
 
 #### Scenario: Unauthenticated mutation rejected
-- **GIVEN** a request to set an auto-cancel policy or schedule a cancel with no valid proof of a
-  party's pkh
+- **GIVEN** a request to set an auto-cancel policy, schedule a cancel, or relay a signed tx with no
+  valid proof of a party's pkh
 - **WHEN** the API receives it
-- **THEN** the request is rejected (401/403) and no schedule/policy is recorded
+- **THEN** the request is rejected (401/403) and no schedule/policy/tx is recorded
 
 ### Requirement: Postgres schema (derived state)
 The txserver SHALL persist derived state in Postgres. The schema SHALL include at least:
