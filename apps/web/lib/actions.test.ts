@@ -143,7 +143,6 @@ describe("inputPathsFor", () => {
           signableInputs: [
             { index: 2, lockingBytecode: LOCK1, satoshis: "1", address: "" },
             { index: 3, lockingBytecode: LOCK0, satoshis: "1", address: "" },
-            { index: 4, lockingBytecode: "76a914" + "99".repeat(20) + "88ac", satoshis: "1", address: "" },
           ],
         },
         ADDRESSES,
@@ -151,8 +150,22 @@ describe("inputPathsFor", () => {
     ).toEqual([
       [2, "receive", 1],
       [3, "receive", 0],
-      [4, "receive", 0],
     ]);
+  });
+
+  it("skips inputs this wallet does not own (e.g. a counterparty's) instead of guessing", () => {
+    expect(
+      inputPathsFor(
+        {
+          signableInputs: [
+            { index: 2, lockingBytecode: LOCK1, satoshis: "1", address: "" },
+            // Not one of this wallet's pkhs — the counterparty's presence input.
+            { index: 3, lockingBytecode: "76a914" + "99".repeat(20) + "88ac", satoshis: "1", address: "" },
+          ],
+        },
+        ADDRESSES,
+      ),
+    ).toEqual([[2, "receive", 1]]);
   });
 });
 

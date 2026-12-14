@@ -241,6 +241,9 @@ export class OracleActionsService {
    * signed oracle message and settles against it. Throws
    * `OracleActionDeferredError` when no fresh message is available.
    */
+  // NOTE (review F5): buildOracleWithdraw/Reactivate are retained only as reference/
+  // parity fixtures — the app builds these with the shared builder. buildOracleMigrate
+  // (below) is still used by the service-only recovery path.
   async buildOracleWithdraw(
     sub: Subscription,
     options: BuildOracleWithdrawOptions,

@@ -43,6 +43,7 @@ import {
 import type { DerivedAddress } from "@/components/wallet-provider";
 import type { WalletUtxo } from "@/lib/txserver";
 import type { ElectrumChain } from "@/lib/electrum";
+import { binToHex, hashTransactionUiOrder, hexToBin } from "@bitauth/libauth";
 import { assertSigned, inputPathsFor, toCovenantUtxo, toSpendInput } from "@/lib/actions";
 
 /** What the covenant actions need from the wallet (WizardConnect + signer). */
@@ -179,12 +180,23 @@ export async function runTokenAction(
   });
   assertSigned(signedHex);
 
+  // Two-signature actions finish at the counterparty (they sign, then relay the
+  // broadcast); this party never broadcasts alone.
+  const mutual = MUTUAL.has(request.action);
+  let txid: string | null = null;
+  if (!mutual) {
+    const broadcastTxid = await context.chain.broadcast(signedHex);
+    // A buggy/hostile chain bridge could return a valid-looking but different
+    // txid. The txid is the hash of the *signed* bytes (BCH has no wtxid).
+    const expectedTxid = binToHex(hashTransactionUiOrder(hexToBin(signedHex)));
+    if (broadcastTxid !== expectedTxid) {
+      throw new Error(`broadcast txid ${broadcastTxid} does not match the signed transaction ${expectedTxid}`);
+    }
+    txid = broadcastTxid;
+  }
+
   return {
-    // Two-signature actions finish at the counterparty (they sign, then relay the
-    // broadcast); this party never broadcasts alone.
-    ...(MUTUAL.has(request.action)
-      ? { txid: null, signedHex }
-      : { txid: await context.chain.broadcast(signedHex) }),
+    ...(mutual ? { txid: null, signedHex } : { txid }),
     nextState: (plan.nextState as SubscriptionState | undefined) ?? view.state,
     ...(plan.escrow === undefined ? {} : { escrow: plan.escrow }),
     fee: built.fee,
@@ -322,9 +334,14 @@ function selectFeeInput(
   tokenInputs: WalletUtxo[],
   presenceInput?: WalletUtxo,
 ): WalletUtxo | undefined {
-  const spent = new Set([...tokenInputs, ...(presenceInput === undefined ? [] : [presenceInput])]);
+  // Compare by outpoint (txid:vout), not object identity — a copied/wrapped
+  // WalletUtxo would otherwise be re-added and double-spend the same UTXO.
+  const outpoint = (u: WalletUtxo): string => `${u.txid}:${u.vout}`;
+  const spent = new Set(
+    [...tokenInputs, ...(presenceInput === undefined ? [] : [presenceInput])].map(outpoint),
+  );
   return utxos.find(
-    (utxo) => !spent.has(utxo) && (utxo.token === undefined || utxo.token === null),
+    (utxo) => !spent.has(outpoint(utxo)) && (utxo.token === undefined || utxo.token === null),
   );
 }
 

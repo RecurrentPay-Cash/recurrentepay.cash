@@ -198,6 +198,10 @@ export class TokenActionsService {
    * supporter reclaim `escrow − gross − retained` (plus any same-cat strays). The
    * supporter's presence input is an unsigned placeholder the client signs.
    */
+  // NOTE (review F5): the build* helpers below are retained only as reference/parity
+  // fixtures — the web app builds withdraw/reactivate/fund with the shared builder and
+  // this server no longer exports them. Remove them (and their tests) once the token
+  // actions are fully off these helpers.
   async buildTokenWithdraw(
     sub: Subscription,
     options: BuildTokenWithdrawOptions,

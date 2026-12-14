@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { binToHex, decodeTransaction, hexToBin } from "@bitauth/libauth";
+import { binToHex, decodeTransaction, hashTransactionUiOrder, hexToBin } from "@bitauth/libauth";
 import {
   covenantLock,
   decodeCommitment,
@@ -74,7 +74,7 @@ function makeContext(utxos: ElectrumUtxo[]): {
   broadcast: ReturnType<typeof vi.fn>;
   sign: ReturnType<typeof vi.fn>;
 } {
-  const broadcast = vi.fn(async (hex: string) => hex.slice(0, 64).padEnd(64, "0"));
+  const broadcast = vi.fn(async (hex: string) => binToHex(hashTransactionUiOrder(hexToBin(hex))));
   const sign = vi.fn(async (request: { unsignedHex: string }) => request.unsignedHex);
   return {
     context: {
@@ -179,7 +179,7 @@ describe("runTokenAction — reactivate", () => {
         fundsCategory: FUNDS_CAT,
         action: "reactivate",
         walletUtxos: [
-          walletUtxo({ token: { category: FUNDS_CAT, amount: "20" } }),
+          walletUtxo({ txid: "f1".repeat(32), token: { category: FUNDS_CAT, amount: "20" } }),
           walletUtxo(),
         ],
       }),
@@ -193,7 +193,7 @@ describe("runTokenAction — reactivate", () => {
       fundsCategory: FUNDS_CAT,
       action: "reactivate",
       walletUtxos: [
-        walletUtxo({ token: { category: FUNDS_CAT, amount: "20" } }),
+        walletUtxo({ txid: "f1".repeat(32), token: { category: FUNDS_CAT, amount: "20" } }),
         walletUtxo(),
       ],
     });
@@ -243,13 +243,8 @@ describe("runTokenAction — modify (two-signature)", () => {
     expect(outpoints).toHaveLength(4); // state, escrow, supporter presence, counterparty
     expect(outpoints).toContain(`${COUNTERPARTY.txid}:${COUNTERPARTY.vout}`);
     expect(outpoints).toContain(`${walletUtxo().txid}:0`);
-    // Both presence inputs are signable (this party signs its own; the other signs theirs).
-    expect((request as unknown as { inputPaths: unknown[] }).inputPaths).toEqual(
-      expect.arrayContaining([
-        [2, "receive", 0],
-        [3, "receive", 0],
-      ]),
-    );
+    // This wallet signs only its own input(s); the counterparty signs theirs.
+    expect((request as unknown as { inputPaths: unknown[] }).inputPaths).toEqual([[2, "receive", 0]]);
 
     // The new terms landed on the state output.
     const decoded = decodeTransaction(hexToBin(result.signedHex!));
@@ -303,13 +298,11 @@ describe("runTokenAction — migrate (two-signature)", () => {
     const outpoints = decodedInputs(result.signedHex!);
     expect(outpoints).toHaveLength(5);
     expect(outpoints).toContain(`${COUNTERPARTY.txid}:${COUNTERPARTY.vout}`);
-    expect(request.inputPaths).toEqual(
-      expect.arrayContaining([
-        [2, "receive", 0],
-        [3, "receive", 0],
-        [4, "receive", 0],
-      ]),
-    );
+    // This wallet signs its funding + presence inputs; the counterparty signs theirs.
+    expect(request.inputPaths).toEqual([
+      [2, "receive", 0],
+      [3, "receive", 0],
+    ]);
 
     // The state output carries the new funds category.
     const decoded = decodeTransaction(hexToBin(result.signedHex!));

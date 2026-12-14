@@ -37,3 +37,9 @@
 - [x] 5.1 Update `openspec/specs/txserver/spec.md` (remove the prepare/relay surface) and
   `openspec/specs/web-app/spec.md` (app-side build/sign/broadcast + Electrum-over-WSS), and verify
   `openspec validate add-app-side-tx`
+
+## Notes
+
+- The **oracle pull** still assembles by hand in `oracle-pull-executor.service.ts`; it is **not**
+  on the shared builder, so the byte-parity test does **not** cover the oracle pull path (only the
+  token pull and the app paths). Moving the oracle executors onto `planOracle*` is a follow-up.

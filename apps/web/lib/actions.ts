@@ -156,11 +156,18 @@ export function inputPathsFor(
   addresses: DerivedAddress[] = [],
 ): Array<[number, "receive", number]> {
   const indexByPkh = new Map(addresses.map((address) => [address.pkh.toLowerCase(), address.index]));
-  return built.signableInputs.map((input: SignableInput) => {
+  const paths: Array<[number, "receive", number]> = [];
+  for (const input of built.signableInputs) {
     const pkh = pkhFromP2pkhLock(input.lockingBytecode);
-    const addressIndex = pkh === null ? undefined : indexByPkh.get(pkh);
-    return [input.index, "receive", addressIndex ?? 0];
-  });
+    // Only this wallet's inputs get a path (it signs its own; a counterparty signs
+    // theirs when the partially-signed tx reaches them). Never guess a path for an
+    // input we do not own — a wrong key would fail signing confusingly.
+    if (pkh === null) continue;
+    const addressIndex = indexByPkh.get(pkh);
+    if (addressIndex === undefined) continue;
+    paths.push([input.index, "receive", addressIndex]);
+  }
+  return paths;
 }
 
 /** Assert the wallet's signed result is a decodable transaction hex. */
