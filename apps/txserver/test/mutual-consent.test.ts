@@ -3,16 +3,16 @@
  * (modify / migrate)).
  *
  * `modify`/`migrate` require both parties present in one tx. The relay stores a
- * proposal, not raw bytes, and **rebuilds the tx at prepare time** against the
- * live outpoints — an intervening covenant spend (or a `setPkh`) is picked up,
- * never replayed.
+ * proposal, not raw bytes; the **app** builds the mutual tx itself (the `appBuilt`
+ * helper drives the shared builder, exactly as `apps/web` does) against the live
+ * outpoints, and `broadcast` relays the signed tx.
  *
- * **The relay holds no key.** `prepare` returns an unsigned template; the party
- * signs the presence inputs **client-side** (the `signPrepared` helper in
- * `client-signer.ts` models the wallet) and `broadcast` relays the signed tx. The
- * tests drive the full no-key path against a `MockNetworkProvider` seeded with the
- * covenant's UTXOs, so the signed tx is validated against the real contract
- * bytecode.
+ * **The relay holds no key and never builds or exports a tx** (there is no
+ * `prepare`). Each party signs their own presence input **client-side** (the
+ * `signPrepared` helper in `client-signer.ts` models the wallet) and `broadcast`
+ * relays the signed tx. The tests drive the full no-key path against a
+ * `MockNetworkProvider` seeded with the covenant's UTXOs, so the signed tx is
+ * validated against the real contract bytecode.
  */
 import { DataSource } from 'typeorm';
 import { binToHex, decodeTransaction, hexToBin } from '@bitauth/libauth';
@@ -38,12 +38,21 @@ import { NotificationService } from '../src/notifications/notification.service.j
 import { MutualConsentProposalRepository } from '../src/relay/mutual-consent-proposal.repository.js';
 import { MutualConsentService } from '../src/relay/mutual-consent.service.js';
 import type { CounterpartyInput, NewAssetInput } from '../src/relay/mutual-consent-builder.js';
-import { p2pkhAddress } from '../src/relay/mutual-consent-builder.js';
 import { signPrepared } from './client-signer.js';
 import { DAY, FUNDS_CAT, STATE_CAT, T, makeState } from './fixtures.js';
+import {
+  buildAction,
+  covenantLock,
+  oracleCovenantLock,
+  planMigrate,
+  planModify,
+  planOracleModify,
+  readCovenant,
+  readOracleCovenant,
+  type SpendInput,
+} from 'shared';
 
 const { hash160 } = utils;
-
 const CO_TXID = 'a1'.repeat(32);
 const INIT_TXID = 'b2'.repeat(32);
 const CP_TXID = 'c3'.repeat(32);
@@ -95,6 +104,63 @@ function newAssetInput(
     category,
     amount,
   };
+}
+
+/**
+ * Build the two-signature tx exactly as the app does (`shared`: readCovenant →
+ * plan → buildAction), with both parties' presence inputs, then sign it
+ * client-side. The relay never sees this unsigned tx.
+ */
+async function appBuilt(
+  sub: Subscription,
+  provider: MockNetworkProvider,
+  kind: 'modify' | 'migrate',
+  asset: 'token' | 'oracle',
+  terms: {
+    amountNext?: string;
+    periodNext?: number;
+    newFundsCategory?: string;
+    newAmount?: string;
+    newAmountNext?: string;
+  },
+  options: { newAssetInputs?: SpendInput[] } = {},
+): Promise<ReturnType<typeof buildAction>> {
+  const lock = asset === 'oracle' ? oracleCovenantLock(STATE_CAT) : sub.covenantAddress();
+  const utxos = (await provider.getUtxosForLockingBytecode(lock)).map((u) => ({
+    ...u,
+    lockingBytecode: lock,
+  }));
+  const view = asset === 'oracle' ? readOracleCovenant(utxos, STATE_CAT) : readCovenant(utxos, STATE_CAT);
+  const now = T + 60;
+  const plan =
+    kind === 'modify'
+      ? // The oracle and token `modify` share the term args; the token "view" is
+        // only needed for the asset that was read, so dispatch on the asset.
+        (asset === 'oracle' ? planOracleModify : planModify)(view as never, now, {
+          amountNext: BigInt(terms.amountNext ?? '0'),
+          periodNext: terms.periodNext ?? 0,
+        })
+      : planMigrate(
+          view as never,
+          now,
+          {
+            newFundsCategory: terms.newFundsCategory ?? '',
+            newAmount: BigInt(terms.newAmount ?? '0'),
+            newAmountNext: BigInt(terms.newAmountNext ?? '0'),
+          },
+          options.newAssetInputs ?? [],
+        );
+  const presence: SpendInput[] = [
+    presenceInput(INIT_TXID, binToHex(view.state.supporterPkh)),
+    presenceInput(CP_TXID, binToHex(view.state.supporteePkh)),
+  ];
+  return buildAction({
+    plan,
+    stateCategory: STATE_CAT,
+    asset,
+    provider,
+    inputs: [...(options.newAssetInputs ?? []), ...presence],
+  });
 }
 
 describe('MutualConsentService', () => {
@@ -214,7 +280,7 @@ describe('MutualConsentService', () => {
     expect(notes.some((n) => n.type === 'proposal_created')).toBe(true);
   });
 
-  it('prepare returns an unsigned template + signableInputs and does NOT broadcast', async () => {
+  it('client-built (app) modify → broadcast: the two-signature tx is VM-accepted, relay holds no key', async () => {
     const sub = await track();
     const view = await relay.propose({
       subscription: sub,
@@ -228,139 +294,15 @@ describe('MutualConsentService', () => {
       supporteePkh: hexToBin(SUPPORTEE_PKH),
     }));
 
-    // The relay never broadcasts during prepare: spy on the provider directly.
-    let broadcastCalled = false;
-    const originalSend = provider.sendRawTransaction.bind(provider);
-    provider.sendRawTransaction = async (hex: string) => {
-      broadcastCalled = true;
-      return originalSend(hex);
-    };
-
-    const prepared = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
-
-    expect(prepared.status).toBe('pending');
-    expect(prepared.unsignedHex).toMatch(/^[0-9a-f]+$/);
-    // Both presence inputs are signable (P2PKH locks).
-    expect(prepared.signableInputs).toHaveLength(2);
-    expect(prepared.signableInputs.map((s) => s.lockingBytecode)).toEqual(
+    // The app builds the tx itself (shared builder): both parties' presence inputs.
+    const built = await appBuilt(sub, provider, 'modify', 'token', { amountNext: '20', periodNext: DAY });
+    expect(built.signableInputs).toHaveLength(2);
+    expect(built.signableInputs.map((s) => s.lockingBytecode)).toEqual(
       expect.arrayContaining([p2pkh(SUPPORTER_PKH), p2pkh(SUPPORTEE_PKH)]),
     );
-    // Each signable input carries the P2PKH address (the dapp maps it to an HD index).
-    expect(prepared.signableInputs.map((s) => s.address)).toEqual(
-      expect.arrayContaining([
-        p2pkhAddress(p2pkh(SUPPORTER_PKH)),
-        p2pkhAddress(p2pkh(SUPPORTEE_PKH)),
-      ]),
-    );
-    // `sourceOutputs` is positional: covenant state, escrow, then the two presence inputs.
-    const decodedPrepared = decodeTransaction(hexToBin(prepared.unsignedHex));
-    if (typeof decodedPrepared === 'string') throw new Error(decodedPrepared);
-    expect(prepared.sourceOutputs).toHaveLength(decodedPrepared.inputs.length);
-    expect(prepared.sourceOutputs[0]).toMatchObject({
-      outpointTransactionHash: CO_TXID,
-      outpointIndex: 1,
-      unlockingBytecode: '',
-      valueSatoshis: '20000',
-      token: { category: STATE_CAT, nft: { capability: 'mutable' } },
-    });
-    expect(prepared.sourceOutputs[1]).toMatchObject({
-      outpointTransactionHash: CO_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '20000',
-      token: { category: FUNDS_CAT },
-    });
-    expect(prepared.sourceOutputs[2]).toMatchObject({
-      outpointTransactionHash: INIT_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '1000000',
-    });
-    expect(prepared.sourceOutputs[3]).toMatchObject({
-      outpointTransactionHash: CP_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '1000000',
-    });
-    // The relay never broadcasts during prepare.
-    expect(broadcastCalled).toBe(false);
-    // The proposal is still pending (nothing signed yet).
-    const rows = await dataSource.getRepository(MutualConsentProposal).find();
-    expect(rows[0]!.status).toBe('pending');
-  });
 
-  it('prepare rebuilds against the CURRENT outpoints (picks up a setPkh)', async () => {
-    const sub = await track();
-    const view = await relay.propose({
-      subscription: sub,
-      callerPkh: SUPPORTER_PKH,
-      kind: 'modify',
-      terms: { amountNext: '20', periodNext: DAY },
-      now: T,
-    });
-
-    // A `setPkh` moved the supporter AFTER the proposal was stored: the live
-    // commitment now carries a new supporter pkh. A replayed tx would fail; a
-    // rebuild picks it up.
-    const movedKey = new Uint8Array(32).fill(0x77);
-    const movedPkh = binToHex(hash160(new SignatureTemplate(movedKey).publicKey));
-    const moved = makeState({
-      supporterPkh: hexToBin(movedPkh),
-      supporteePkh: hexToBin(SUPPORTEE_PKH),
-    });
-    seedChain(101n, moved);
-    const prepared = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, movedPkh),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
-
-    // The rebuilt state output carries the NEW supporter pkh (proof of rebuild).
-    const decodedPrepared2 = decodeTransaction(hexToBin(prepared.unsignedHex));
-    if (typeof decodedPrepared2 === 'string') throw new Error(decodedPrepared2);
-    const stateOut = decodedPrepared2.outputs.find(
-      (o) => o.token?.nft !== undefined && binToHex(o.token.category) === STATE_CAT,
-    );
-    expect(stateOut).toBeDefined();
-    const next = decodeCommitment(stateOut!.token!.nft!.commitment);
-    expect(binToHex(next.supporterPkh)).toBe(movedPkh);
-    // The modified terms landed on-chain.
-    expect(next.amountNext).toBe(20n);
-    expect(next.periodNext).toBe(DAY);
-  });
-
-  it('prepare → client-sign → broadcast: the modify tx is VM-accepted, relay holds no key', async () => {
-    const sub = await track();
-    const view = await relay.propose({
-      subscription: sub,
-      callerPkh: SUPPORTER_PKH,
-      kind: 'modify',
-      terms: { amountNext: '20', periodNext: DAY },
-      now: T,
-    });
-    seedChain(101n, makeState({
-      supporterPkh: hexToBin(SUPPORTER_PKH),
-      supporteePkh: hexToBin(SUPPORTEE_PKH),
-    }));
-
-    const prepared = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
-
-    // The client signs OUTSIDE the relay (keys live only in the test).
-    const signedHex = signPrepared(prepared.unsignedHex, prepared.signableInputs, {
+    // Each party signs client-side (keys live only in the test; the relay sees neither).
+    const signedHex = signPrepared(built.unsignedHex, built.signableInputs, {
       [p2pkh(SUPPORTER_PKH)]: SUPPORTER_KEY,
       [p2pkh(SUPPORTEE_PKH)]: SUPPORTEE_KEY,
     });
@@ -378,9 +320,20 @@ describe('MutualConsentService', () => {
     // The mock provider runs the tx against the covenant's real bytecode: a bad
     // output layout / missing presence input / unsigned input throws here.
     await expect(provider.sendRawTransaction(signedHex)).resolves.toBe(result.txid);
+
+    // The modified terms landed on-chain.
+    const decoded = decodeTransaction(hexToBin(signedHex));
+    if (typeof decoded === 'string') throw new Error(decoded);
+    const stateOut = decoded.outputs.find(
+      (o) => o.token?.nft !== undefined && binToHex(o.token.category) === STATE_CAT,
+    );
+    expect(stateOut).toBeDefined();
+    const next = decodeCommitment(stateOut!.token!.nft!.commitment);
+    expect(next.amountNext).toBe(20n);
+    expect(next.periodNext).toBe(DAY);
   });
 
-  it('prepare → client-sign → broadcast: the migrate tx (with funding input) is VM-accepted', async () => {
+  it('client-built (app) migrate → broadcast: the swap tx (with funding input) is VM-accepted', async () => {
     const NEW_CAT = 'aabbccdd'.repeat(8);
     const FUND_TXID = 'd4'.repeat(32);
     const sub = await track();
@@ -395,9 +348,8 @@ describe('MutualConsentService', () => {
       supporterPkh: hexToBin(SUPPORTER_PKH),
       supporteePkh: hexToBin(SUPPORTEE_PKH),
     }));
-    // The caller supplies the new-asset funding UTXO (as the harness does); the
-    // builder adds it as an input so the new-category escrow output is not an
-    // implicit mint. `newEscrow = totalIn(NEW_CAT) = 20`.
+    // The app's wallet holds the new-asset funding UTXO; it is an input so the
+    // new-category escrow output is not an implicit mint (`newEscrow = 20`).
     provider.addUtxo(p2pkh(SUPPORTER_PKH), {
       txid: FUND_TXID,
       vout: 0,
@@ -405,38 +357,35 @@ describe('MutualConsentService', () => {
       token: { category: NEW_CAT, amount: 20n },
     });
 
-    const prepared = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      newAssetInputs: [newAssetInput(FUND_TXID, SUPPORTER_PKH, NEW_CAT, 20n)],
-      now: T + 60,
-    });
+    const built = await appBuilt(
+      sub,
+      provider,
+      'migrate',
+      'token',
+      { newFundsCategory: NEW_CAT, newAmount: '10', newAmountNext: '10' },
+      {
+        newAssetInputs: [
+          {
+            txid: FUND_TXID,
+            vout: 0,
+            satoshis: 20_000n,
+            lockingBytecode: p2pkh(SUPPORTER_PKH),
+            token: { category: NEW_CAT, amount: 20n },
+          },
+        ],
+      },
+    );
 
-    // Three signable inputs: both presence inputs + the funding input (all P2PKH).
-    expect(prepared.signableInputs).toHaveLength(3);
-    // Each signable input carries the P2PKH address (the dapp maps it to an HD index).
-    expect(prepared.signableInputs.map((s) => s.address)).toEqual(
+    // Three signable inputs: the funding input + both presence inputs (all P2PKH).
+    expect(built.signableInputs).toHaveLength(3);
+    expect(built.signableInputs.map((s) => s.lockingBytecode)).toEqual(
       expect.arrayContaining([
-        p2pkhAddress(p2pkh(SUPPORTER_PKH)),
-        p2pkhAddress(p2pkh(SUPPORTEE_PKH)),
+        p2pkh(SUPPORTER_PKH),
+        p2pkh(SUPPORTEE_PKH),
       ]),
     );
-    // `sourceOutputs` is positional: covenant state, escrow, the new-asset funding
-    // input, then the two presence inputs.
-    const decodedPrepared = decodeTransaction(hexToBin(prepared.unsignedHex));
-    if (typeof decodedPrepared === 'string') throw new Error(decodedPrepared);
-    expect(prepared.sourceOutputs).toHaveLength(decodedPrepared.inputs.length);
-    expect(prepared.sourceOutputs[2]).toMatchObject({
-      outpointTransactionHash: FUND_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '20000',
-      token: { category: NEW_CAT, amount: '20' },
-    });
 
-    const signedHex = signPrepared(prepared.unsignedHex, prepared.signableInputs, {
+    const signedHex = signPrepared(built.unsignedHex, built.signableInputs, {
       [p2pkh(SUPPORTER_PKH)]: SUPPORTER_KEY,
       [p2pkh(SUPPORTEE_PKH)]: SUPPORTEE_KEY,
     });
@@ -477,20 +426,14 @@ describe('MutualConsentService', () => {
       supporteePkh: hexToBin(SUPPORTEE_PKH),
     }));
 
-    const prepared = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
+    const built = await appBuilt(sub, provider, 'modify', 'token', { amountNext: '20', periodNext: DAY });
 
     // The unsigned template: the VM rejects it (empty stack on the P2PKH inputs).
     await expect(
       relay.broadcast({
         proposalId: view.id,
         callerPkh: SUPPORTEE_PKH,
-        signedHex: prepared.unsignedHex,
+        signedHex: built.unsignedHex,
         now: T + 60,
       }),
     ).rejects.toThrow();
@@ -513,14 +456,8 @@ describe('MutualConsentService', () => {
       supporteePkh: hexToBin(SUPPORTEE_PKH),
     }));
 
-    const prepared = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
-    const signedHex = signPrepared(prepared.unsignedHex, prepared.signableInputs, {
+    const built = await appBuilt(sub, provider, 'modify', 'token', { amountNext: '20', periodNext: DAY });
+    const signedHex = signPrepared(built.unsignedHex, built.signableInputs, {
       [p2pkh(SUPPORTER_PKH)]: SUPPORTER_KEY,
       [p2pkh(SUPPORTEE_PKH)]: SUPPORTEE_KEY,
     });
@@ -564,7 +501,7 @@ describe('MutualConsentService', () => {
     expect(rows[0]!.status).toBe('pending');
   });
 
-  it('voids the proposal when the subscription is already terminated', async () => {
+  it('a proposal on a terminated subscription still relays a client-signed tx to a void state (rejected)', async () => {
     const sub = await track();
     const view = await relay.propose({
       subscription: sub,
@@ -594,15 +531,17 @@ describe('MutualConsentService', () => {
       nextPaymentAt: null,
     });
 
-    const result = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
+    // A terminated sub has no live covenant UTXO, so the broadcast cannot spend
+    // the current state outpoint and the proposal is voided.
+    await expect(
+      relay.broadcast({
+        proposalId: view.id,
+        callerPkh: SUPPORTEE_PKH,
+        signedHex: '01',
+        now: T + 60,
+      }),
+    ).rejects.toThrow(/no live state UTXO/i);
 
-    expect(result.status).toBe('void');
     const rows = await dataSource.getRepository(MutualConsentProposal).find();
     expect(rows[0]!.status).toBe('void');
   });
@@ -622,18 +561,9 @@ describe('MutualConsentService', () => {
 
     const rows = await dataSource.getRepository(MutualConsentProposal).find();
     expect(rows[0]!.status).toBe('revoked');
-    // A revoked proposal never prepares.
-    const result = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
-    expect(result.status).toBe('revoked');
   });
 
-  it('an expired proposal is not prepared and the counterparty is notified', async () => {
+  it('expires a proposal past its window and notifies the counterparty', async () => {
     const sub = await track();
     const view = await relay.propose({
       subscription: sub,
@@ -644,15 +574,8 @@ describe('MutualConsentService', () => {
     });
     seedChain(101n);
 
-    const result = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 24 * 60 * 60 + 1,
-    });
+    await relay.expire(view.id, T + 24 * 60 * 60 + 1);
 
-    expect(result.status).toBe('expired');
     const rows = await dataSource.getRepository(MutualConsentProposal).find();
     expect(rows[0]!.status).toBe('expired');
     const notes = await dataSource.getRepository(Notification).find();
@@ -725,15 +648,12 @@ describe('MutualConsentService', () => {
     provider.addUtxo(p2pkh(SUPPORTER_PKH), { txid: INIT_TXID, vout: 0, satoshis: 1_000_000n });
     provider.addUtxo(p2pkh(SUPPORTEE_PKH), { txid: CP_TXID, vout: 0, satoshis: 1_000_000n });
 
-    const prepared = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
+    // The app builds the oracle mutual tx itself (`asset: 'oracle'`, single UTXO).
+    const built = await appBuilt(sub, provider, 'modify', 'oracle', {
+      amountNext: '20',
+      periodNext: DAY,
     });
-
-    const signedHex = signPrepared(prepared.unsignedHex, prepared.signableInputs, {
+    const signedHex = signPrepared(built.unsignedHex, built.signableInputs, {
       [p2pkh(SUPPORTER_PKH)]: SUPPORTER_KEY,
       [p2pkh(SUPPORTEE_PKH)]: SUPPORTEE_KEY,
     });
@@ -758,32 +678,6 @@ describe('MutualConsentService', () => {
     const next = oracle.decodeCommitment(stateOut!.token!.nft!.commitment);
     expect(next.amountNext).toBe(20n);
     expect(next.periodNext).toBe(DAY);
-  });
-
-  it('voids the proposal when the rebuild finds no live covenant UTXO (intervening spend)', async () => {
-    const sub = await track();
-    const view = await relay.propose({
-      subscription: sub,
-      callerPkh: SUPPORTER_PKH,
-      kind: 'modify',
-      terms: { amountNext: '20', periodNext: DAY },
-      now: T,
-    });
-    // No seedChain(): the covenant UTXOs are gone (an intervening spend consumed
-    // them). The rebuild throws "no state UTXO" and the proposal must be void.
-    const result = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
-
-    expect(result.status).toBe('void');
-    const rows = await dataSource.getRepository(MutualConsentProposal).find();
-    expect(rows[0]!.status).toBe('void');
-    const notes = await dataSource.getRepository(Notification).find();
-    expect(notes.some((n) => n.type === 'proposal_void')).toBe(true);
   });
 
   it('expireDue expires every pending proposal past its window and notifies', async () => {
@@ -818,14 +712,8 @@ describe('MutualConsentService', () => {
       supporterPkh: hexToBin(SUPPORTER_PKH),
       supporteePkh: hexToBin(SUPPORTEE_PKH),
     }));
-    const prepared = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
-    const signedHex = signPrepared(prepared.unsignedHex, prepared.signableInputs, {
+    const built = await appBuilt(sub, provider, 'modify', 'token', { amountNext: '20', periodNext: DAY });
+    const signedHex = signPrepared(built.unsignedHex, built.signableInputs, {
       [p2pkh(SUPPORTER_PKH)]: SUPPORTER_KEY,
       [p2pkh(SUPPORTEE_PKH)]: SUPPORTEE_KEY,
     });
@@ -857,10 +745,10 @@ describe('MutualConsentService', () => {
     ).rejects.toThrow(/only the supporter or supportee/i);
   });
 
-  it('refuses a migrate with no new-asset funding input', async () => {
+  it('the app cannot build a migrate with no new-asset funding input (implicit mint refused)', async () => {
     const NEW_CAT = 'aabbccdd'.repeat(8);
     const sub = await track();
-    const view = await relay.propose({
+    await relay.propose({
       subscription: sub,
       callerPkh: SUPPORTER_PKH,
       kind: 'migrate',
@@ -873,18 +761,17 @@ describe('MutualConsentService', () => {
     }));
 
     // Without a funding input the new-category escrow would be an implicit mint;
-    // the builder refuses before building.
-    const result = await relay.prepare({
-      proposalId: view.id,
-      callerPkh: SUPPORTEE_PKH,
-      initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-      counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
-      now: T + 60,
-    });
-    expect(result.status).toBe('void');
+    // the shared builder (which the app calls) refuses before building.
+    await expect(
+      appBuilt(sub, provider, 'migrate', 'token', {
+        newFundsCategory: NEW_CAT,
+        newAmount: '10',
+        newAmountNext: '10',
+      }),
+    ).rejects.toThrow(/at least one new-asset funding input/i);
   });
 
-  it('only the counterparty may prepare; the initiator is rejected', async () => {
+  it('only the counterparty may broadcast; the initiator is rejected', async () => {
     const sub = await track();
     const view = await relay.propose({
       subscription: sub,
@@ -897,16 +784,17 @@ describe('MutualConsentService', () => {
       supporterPkh: hexToBin(SUPPORTER_PKH),
       supporteePkh: hexToBin(SUPPORTEE_PKH),
     }));
+    const built = await appBuilt(sub, provider, 'modify', 'token', { amountNext: '20', periodNext: DAY });
 
+    // The initiator's path is `revoke`; they cannot relay the counterparty's tx.
     await expect(
-      relay.prepare({
+      relay.broadcast({
         proposalId: view.id,
         callerPkh: SUPPORTER_PKH,
-        initiatorInput: presenceInput(INIT_TXID, SUPPORTER_PKH),
-        counterpartyInput: presenceInput(CP_TXID, SUPPORTEE_PKH),
+        signedHex: built.unsignedHex,
         now: T + 60,
       }),
-    ).rejects.toThrow(/only the counterparty may prepare/i);
+    ).rejects.toThrow(/only the counterparty may broadcast/i);
   });
 
   it('only the initiator may revoke; the counterparty is rejected', async () => {

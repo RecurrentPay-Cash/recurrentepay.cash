@@ -216,37 +216,6 @@ export class SubscriptionsController {
     return { revoked: true };
   }
 
-  /**
-   * Prepare a **withdraw** for a supporter (spec § Withdraw — oracle-priced). The
-   * server rebuilds the tx against the current outpoints and returns the
-   * **unsigned** hex + the presence input(s) the client must sign. It never
-   * broadcasts an unsigned tx and holds no party key.
-   */
-  @Post(':stateCategory/withdraw/prepare')
-  async prepareWithdraw(
-    @Req() request: AuthedRequest,
-    @Param('stateCategory') stateCategory: string,
-    @Body() body: { supporterInput?: RawOracleInput },
-  ) {
-    const pkh = this.guard.caller(request);
-    const row = await this.requireSupporter(stateCategory, pkh);
-    const now = Math.floor(Date.now() / 1000);
-    const built = await this.oracleActions.buildOracleWithdraw(row, {
-      now,
-      supporterInput: parseOracleInput(body?.supporterInput),
-    });
-    return {
-      stateCategory,
-      unsignedHex: built.hex,
-      signableInputs: built.signableInputs,
-      sourceOutputs: built.sourceOutputs,
-      gross: built.gross.toString(),
-      fee: built.fee.toString(),
-      payout: built.payout.toString(),
-      retained: built.retained.toString(),
-    };
-  }
-
   /** Relay a **client-signed** withdraw tx (verified + broadcast; never re-signs). */
   @Post(':stateCategory/withdraw/broadcast')
   async broadcastWithdraw(
@@ -264,39 +233,6 @@ export class SubscriptionsController {
       body.signedHex,
       Math.floor(Date.now() / 1000),
     );
-  }
-
-  /**
-   * Prepare a **reactivate** for a supporter (spec § Reactivate — oracle-priced,
-   * paused-only). The caller supplies the fresh-funding UTXO(s); the server
-   * returns the unsigned hex + the funding inputs the client must sign.
-   */
-  @Post(':stateCategory/reactivate/prepare')
-  async prepareReactivate(
-    @Req() request: AuthedRequest,
-    @Param('stateCategory') stateCategory: string,
-    @Body() body: { fundingInputs?: RawOracleInput[] },
-  ) {
-    const pkh = this.guard.caller(request);
-    const row = await this.requireSupporter(stateCategory, pkh);
-    const fundingInputs = (body?.fundingInputs ?? []).map(parseOracleInput).filter((i) => i !== undefined);
-    if (fundingInputs.length === 0) {
-      throw new BadRequestException('at least one fundingInput is required');
-    }
-    const now = Math.floor(Date.now() / 1000);
-    const built = await this.oracleActions.buildOracleReactivate(row, {
-      now,
-      fundingInputs,
-    });
-    return {
-      stateCategory,
-      unsignedHex: built.hex,
-      signableInputs: built.signableInputs,
-      sourceOutputs: built.sourceOutputs,
-      supporteeAmount: built.supporteeAmount.toString(),
-      fee: built.fee.toString(),
-      newFunds: built.newFunds.toString(),
-    };
   }
 
   /** Relay a **client-signed** reactivate tx (verified + broadcast). */
@@ -320,57 +256,11 @@ export class SubscriptionsController {
   }
 
   /**
-   * Prepare an oracle-key **migrate**. Two paths (spec § Oracle contract):
-   *
-   *   - `mode: 'mutual'` — supporter + supportee both present; prices at the
-   *     CURRENT oracle (a fresh message is required). Returns the unsigned hex +
-   *     the two presence inputs the client signs, then `migrate/broadcast`.
-   *   - `mode: 'service'` — the platform recovery path for a **dead oracle**: no
-   *     oracle message, prices at `lastRate`. The server holds the service key, so
-   *     it builds and broadcasts directly (`oracle-migrate`); `prepare` returns the
-   *     unsigned hex for inspection only.
-   *
-   * Party-scoped: the caller must be a party to the sub.
+   * Oracle-key **migrate**. The `mode: 'service'` recovery path for a **dead
+   * oracle** is `oracle-migrate` (no oracle message, prices at `lastRate`; the
+   * server holds the service key, so it builds and broadcasts directly). The
+   * mutual (two-party) path is client-built and relayed via `migrate/broadcast`.
    */
-  @Post(':stateCategory/migrate/prepare')
-  async prepareMigrate(
-    @Req() request: AuthedRequest,
-    @Param('stateCategory') stateCategory: string,
-    @Body()
-    body: {
-      newOraclePubkey?: string;
-      mode?: string;
-      supporterInput?: RawOracleInput;
-      counterpartyInput?: RawOracleInput;
-    },
-  ) {
-    const pkh = this.guard.caller(request);
-    const row = await this.requireParty(stateCategory, pkh);
-    if (typeof body?.newOraclePubkey !== 'string' || !/^[0-9a-f]{66}$/i.test(body.newOraclePubkey)) {
-      throw new BadRequestException('newOraclePubkey must be a 33-byte compressed pubkey hex');
-    }
-    const mode = body?.mode === 'service' ? 'service' : body?.mode === 'mutual' ? 'mutual' : undefined;
-    if (mode === undefined) {
-      throw new BadRequestException('mode must be "mutual" or "service"');
-    }
-    const built = await this.oracleActions.buildOracleMigrate(row, {
-      now: Math.floor(Date.now() / 1000),
-      newOraclePubkey: body.newOraclePubkey.toLowerCase(),
-      mode,
-      supporterInput: parseOracleInput(body?.supporterInput),
-      counterpartyInput: parseOracleInput(body?.counterpartyInput),
-    });
-    return {
-      stateCategory,
-      mode,
-      unsignedHex: built.hex,
-      signableInputs: built.signableInputs,
-      sourceOutputs: built.sourceOutputs,
-      newOraclePkHash: built.newOraclePkHash,
-      gross: built.gross.toString(),
-      fee: built.fee.toString(),
-    };
-  }
 
   /** Relay a **client-signed** mutual migrate tx (verified + broadcast). */
   @Post(':stateCategory/migrate/broadcast')
@@ -423,41 +313,13 @@ export class SubscriptionsController {
   }
 
   // ---------------------------------------------------------------------------
-  // Token-path actions: fund / withdraw / reactivate (no oracle, no party key).
+  // Token-path actions: withdraw / reactivate / fund (no oracle, no party key).
   //
-  // These mirror the oracle routes but operate on the **token** covenant (two
-  // UTXOs: state NFT + co-created escrow). The server builds the tx against the
-  // current outpoints with unsigned P2PKH placeholders, returns the hex + the
-  // inputs the client must sign, and relays the client-signed tx. It holds no
-  // party key. `withdraw`/`reactivate` are supporter-only; `fund` is
+  // The app builds and broadcasts these itself over Electrum WebSocket; the
+  // txserver only **relays** the client-signed tx here (verified + broadcast,
+  // never re-signs). `withdraw`/`reactivate` are supporter-only; `fund` is
   // permissionless (any party to the sub may top it up).
   // ---------------------------------------------------------------------------
-
-  /** Prepare a token **withdraw** (supporter only). Returns unsigned hex + signable inputs. */
-  @Post(':stateCategory/withdraw-token/prepare')
-  async prepareTokenWithdraw(
-    @Req() request: AuthedRequest,
-    @Param('stateCategory') stateCategory: string,
-    @Body() body: { supporterInput?: RawOracleInput; strayInputs?: RawTokenInput[] },
-  ) {
-    const pkh = this.guard.caller(request);
-    const row = await this.requireSupporter(stateCategory, pkh);
-    const built = await this.tokenActions.buildTokenWithdraw(row, {
-      now: Math.floor(Date.now() / 1000),
-      supporterInput: parseOracleInput(body?.supporterInput),
-      strayInputs: parseTokenInputs(body?.strayInputs),
-    });
-    return {
-      stateCategory,
-      unsignedHex: built.hex,
-      signableInputs: built.signableInputs,
-      sourceOutputs: built.sourceOutputs,
-      gross: built.gross.toString(),
-      fee: built.fee.toString(),
-      payout: built.payout.toString(),
-      retained: built.retained.toString(),
-    };
-  }
 
   /** Relay a **client-signed** token withdraw (verified + broadcast). */
   @Post(':stateCategory/withdraw-token/broadcast')
@@ -479,34 +341,6 @@ export class SubscriptionsController {
     return { stateCategory, txid };
   }
 
-  /** Prepare a token **reactivate** (supporter only, paused-only). */
-  @Post(':stateCategory/reactivate-token/prepare')
-  async prepareTokenReactivate(
-    @Req() request: AuthedRequest,
-    @Param('stateCategory') stateCategory: string,
-    @Body() body: { fundingInputs?: RawTokenInput[] },
-  ) {
-    const pkh = this.guard.caller(request);
-    const row = await this.requireSupporter(stateCategory, pkh);
-    const fundingInputs = parseTokenInputs(body?.fundingInputs);
-    if (fundingInputs.length === 0) {
-      throw new BadRequestException('at least one fundingInput is required');
-    }
-    const built = await this.tokenActions.buildTokenReactivate(row, {
-      now: Math.floor(Date.now() / 1000),
-      fundingInputs,
-    });
-    return {
-      stateCategory,
-      unsignedHex: built.hex,
-      signableInputs: built.signableInputs,
-      sourceOutputs: built.sourceOutputs,
-      supporteeAmount: built.supporteeAmount.toString(),
-      fee: built.fee.toString(),
-      newFunds: built.newFunds.toString(),
-    };
-  }
-
   /** Relay a **client-signed** token reactivate (verified + broadcast). */
   @Post(':stateCategory/reactivate-token/broadcast')
   async broadcastTokenReactivate(
@@ -525,33 +359,6 @@ export class SubscriptionsController {
       Math.floor(Date.now() / 1000),
     );
     return { stateCategory, txid };
-  }
-
-  /** Prepare a token **fund** (permissionless top-up; any party). */
-  @Post(':stateCategory/fund-token/prepare')
-  async prepareTokenFund(
-    @Req() request: AuthedRequest,
-    @Param('stateCategory') stateCategory: string,
-    @Body() body: { funderInput?: RawTokenInput; strayInputs?: RawTokenInput[] },
-  ) {
-    const pkh = this.guard.caller(request);
-    const row = await this.requireParty(stateCategory, pkh);
-    const funderInput = parseTokenInputs([body?.funderInput as RawTokenInput])[0];
-    if (funderInput === undefined) {
-      throw new BadRequestException('a funderInput is required');
-    }
-    const built = await this.tokenActions.buildTokenFund(row, {
-      now: Math.floor(Date.now() / 1000),
-      funderInput,
-      strayInputs: parseTokenInputs(body?.strayInputs),
-    });
-    return {
-      stateCategory,
-      unsignedHex: built.hex,
-      signableInputs: built.signableInputs,
-      sourceOutputs: built.sourceOutputs,
-      total: built.total.toString(),
-    };
   }
 
   /** Relay a **client-signed** token fund (verified + broadcast). */
@@ -637,79 +444,6 @@ export class SubscriptionsController {
     }
     return row;
   }
-}
-
-/** A raw presence/funding input supplied by the client (no key). */
-interface RawOracleInput {
-  txid?: string;
-  vout?: number;
-  satoshis?: string;
-  lockingBytecode?: string;
-}
-
-/** Validate + normalise a caller-supplied input (whitelist; drops any extra field). */
-function parseOracleInput(raw: RawOracleInput | undefined): {
-  txid: string;
-  vout: number;
-  satoshis: bigint;
-  lockingBytecode: string;
-} | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw.txid !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.txid)) {
-    throw new BadRequestException('input txid must be a 64-char hex txid');
-  }
-  if (!Number.isInteger(raw.vout) || (raw.vout ?? -1) < 0) {
-    throw new BadRequestException('input vout must be a non-negative integer');
-  }
-  if (typeof raw.satoshis !== 'string' || !/^\d+$/.test(raw.satoshis)) {
-    throw new BadRequestException('input satoshis must be a decimal string');
-  }
-  if (typeof raw.lockingBytecode !== 'string' || !/^76a914[0-9a-f]{40}88ac$/i.test(raw.lockingBytecode)) {
-    throw new BadRequestException('input lockingBytecode must be a P2PKH lock');
-  }
-  return {
-    txid: raw.txid.toLowerCase(),
-    vout: raw.vout as number,
-    satoshis: BigInt(raw.satoshis),
-    lockingBytecode: raw.lockingBytecode.toLowerCase(),
-  };
-}
-
-/** A raw token input supplied by the client (a funds-category UTXO; no key). */
-interface RawTokenInput {
-  txid?: string;
-  vout?: number;
-  satoshis?: string;
-  lockingBytecode?: string;
-  category?: string;
-  amount?: string;
-}
-
-/** Validate + normalise a caller-supplied token input (whitelist; drops extras). */
-function parseTokenInputs(raw: RawTokenInput[] | undefined): Array<{
-  txid: string;
-  vout: number;
-  satoshis: bigint;
-  lockingBytecode: string;
-  category: string;
-  amount: bigint;
-}> {
-  if (!Array.isArray(raw)) return [];
-  return raw.map((entry) => {
-    const base = parseOracleInput(entry);
-    if (base === undefined) throw new BadRequestException('token input is required');
-    if (typeof entry.category !== 'string' || !/^[0-9a-f]{64}$/i.test(entry.category)) {
-      throw new BadRequestException('token input category must be a 32-byte category hex');
-    }
-    if (typeof entry.amount !== 'string' || !/^\d+$/.test(entry.amount)) {
-      throw new BadRequestException('token input amount must be a decimal string');
-    }
-    return {
-      ...base,
-      category: entry.category.toLowerCase(),
-      amount: BigInt(entry.amount),
-    };
-  });
 }
 
 /** The API view of a subscription: stored cache + clock-derived fields. */

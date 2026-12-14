@@ -3,45 +3,40 @@
  * (modify / migrate)).
  *
  * `modify` and `migrate` require **both parties present in one transaction**. The
- * txserver relays the flow:
+ * txserver relays only the **coordination**; the **app builds and signs** the tx:
  *
  *   propose   → store a pending proposal + notify the counterparty
- *   prepare   → rebuild the tx against the CURRENT outpoints; return the UNSIGNED
- *               template + the `signableInputs` the client must sign (no broadcast)
  *   broadcast → verify + relay a client-signed tx; notify both
  *   revoke    → the initiator withdraws a pending proposal before signing
  *   expire    → a proposal past its window is not broadcast; notify the counterparty
  *
- * **The relay holds no key.** `prepare` returns an unsigned tx (correctly-sized
- * P2PKH placeholders) and the party signs the presence inputs **client-side**;
- * `broadcast` verifies the signed tx (decodes, spends the current state outpoint,
- * carries both presence inputs) before relaying it. The relay never accepts or
- * holds a private key.
+ * **The relay holds no key and never builds a tx.** There is no `prepare` method:
+ * the app assembles the mutual tx against the live outpoints (it rebuilds on every
+ * attempt, so an intervening spend is picked up — nothing is replayed) and the
+ * parties sign **client-side**; `broadcast` verifies the signed tx (decodes, spends
+ * the current state outpoint, carries both presence inputs) before relaying it.
  *
  * **Fee payer: the initiator** — their presence input pays the fee and receives
  * the BCH change.
  *
- * **Rebuild, never replay.** The proposal stores terms, not bytes: the tx is
- * assembled fresh at prepare time (see `mutual-consent-builder.ts`), so an
- * intervening covenant spend is picked up. A proposal is `void` when the sub is
- * already terminated (its state outpoint is gone) or the rebuild finds no live
- * covenant UTXO.
+ * **Never replay a stale tx.** The proposal stores terms, not bytes, so the app's
+ * tx is assembled fresh against the current outpoints. A proposal is `void` when
+ * the sub is already terminated (its state outpoint is gone) or the rebuild finds
+ * no live covenant UTXO.
  *
- * **Counterparty input (MVP constraint).** Each party's presence input is
- * supplied via the API (`CounterpartyInput`: outpoint + satoshis + P2PKH lock).
- * The covenant's `isPresent` only reads the locking bytecode, so the relay
- * assembles a **correctly-sized unsigned placeholder** presence input — **it never
- * accepts or holds a private key**. The party signs client-side and the relay only
- * broadcasts.
+ * **Counterparty input.** Each party's presence input is their own wallet UTXO
+ * (a P2PKH lock). The app puts both in the tx; the covenant's `isPresent` only
+ * reads the locking bytecode, so **the relay never accepts or holds a private
+ * key** and never assembles an input itself.
  *
- * **Roles.** Only the **counterparty** may `prepare`/`broadcast` a proposal; only
- * the **initiator** may `revoke` it. The API enforces this at the controller; the
+ * **Roles.** Only the **counterparty** may `broadcast` a proposal; only the
+ * **initiator** may `revoke` it. The API enforces this at the controller; the
  * service re-checks it (defense in depth) so a direct service call cannot bypass
  * the two-party consent model.
  *
  * **Oracle migrate is handled by `OracleActionsService`.** `migrate` on an oracle
  * (BCH) sub swaps the oracle key (not the funds category) and is exposed via
- * `POST /subscriptions/:id/migrate/prepare|broadcast` (mutual) and
+ * `POST /subscriptions/:id/migrate/broadcast` (mutual, client-built) and
  * `POST /subscriptions/:id/oracle-migrate` (service-only recovery). This
  * token-path relay refuses it with a clear error.
  */
@@ -58,15 +53,6 @@ import { SubscriptionRepository } from '../subscription/subscription.repository.
 import { AccountRepository } from '../offchain/account.repository.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import { MutualConsentProposalRepository } from './mutual-consent-proposal.repository.js';
-import {
-  buildMigrate,
-  buildModify,
-  type BuiltMutual,
-  type CounterpartyInput,
-  type NewAssetInput,
-  type SignableInput,
-  type SourceOutput,
-} from './mutual-consent-builder.js';
 
 /** DI token for the relay config (expiry window). */
 export const MUTUAL_CONSENT_CONFIG = 'MUTUAL_CONSENT_CONFIG';
@@ -93,18 +79,6 @@ export interface ProposalView {
   initiatorPkh: string;
   /** The counterparty's pkh (only the counterparty may sign). */
   counterpartyPkh: string;
-}
-
-/** The result of a `prepare` call — the unsigned template the client signs. */
-export interface PrepareResult {
-  proposalId: number;
-  status: ProposalStatus;
-  /** The unsigned tx hex (correctly-sized placeholders; not valid to broadcast). */
-  unsignedHex: string;
-  /** The presence/funding inputs the client must sign (P2PKH). */
-  signableInputs: SignableInput[];
-  /** Positional source outputs (one per tx input, in tx order) for WizardConnect. */
-  sourceOutputs: SourceOutput[];
 }
 
 /** The result of a `broadcast` call. */
@@ -138,7 +112,7 @@ export class MutualConsentService {
    * Oracle (BCH) `migrate` is **not** a token-asset swap: it swaps the oracle key
    * and is handled by `OracleActionsService.buildOracleMigrate` (mutual) /
    * `executeOracleMigrateService` (service-only recovery), exposed via
-   * `POST /subscriptions/:id/migrate/prepare|broadcast` and
+   * `POST /subscriptions/:id/migrate/broadcast` and
    * `POST /subscriptions/:id/oracle-migrate`. This token-path relay refuses it.
    */
   async propose(input: {
@@ -181,86 +155,6 @@ export class MutualConsentService {
     });
 
     return this.toView(row);
-  }
-
-  /**
-   * The counterparty **prepares** a pending proposal: the relay rebuilds the tx
-   * against the CURRENT outpoints (never replays stored bytes) and returns the
-   * **unsigned** template plus the `signableInputs` the client must sign.
-   *
-   * The relay **never broadcasts here** and **never holds a key** — the client
-   * signs the presence inputs client-side and calls `broadcast`. A proposal is
-   * `void` when the sub is already terminated (no state outpoint) or the rebuild
-   * finds no live covenant UTXO. An expired proposal is not prepared.
-   */
-  async prepare(input: {
-    proposalId: number;
-    callerPkh: string;
-    initiatorInput: CounterpartyInput;
-    counterpartyInput: CounterpartyInput;
-    newAssetInputs?: NewAssetInput[];
-    now: number;
-  }): Promise<PrepareResult> {
-    const { proposalId, callerPkh, now } = input;
-    const proposal = await this.proposals.findById(proposalId);
-    if (proposal === null) throw new Error(`relay: unknown proposal ${proposalId}`);
-
-    const sub = await this.subscriptions.findById(proposal.subscriptionId);
-    if (sub === null) {
-      await this.void(proposalId, now, 'subscription not found');
-      return { proposalId, status: 'void', unsignedHex: '', signableInputs: [], sourceOutputs: [] };
-    }
-
-    // Only the counterparty may prepare (the initiator's path is `revoke`). The API
-    // enforces this; the service re-checks so a direct call cannot bypass it.
-    const caller = await this.accounts.findOrCreateByPkh(callerPkh);
-    if (caller.id !== proposal.counterpartyAccountId) {
-      throw new Error('relay: only the counterparty may prepare this proposal');
-    }
-
-    // A non-pending proposal cannot be prepared (already broadcast/revoked/void).
-    if (proposal.status !== 'pending') {
-      return { proposalId, status: proposal.status, unsignedHex: '', signableInputs: [], sourceOutputs: [] };
-    }
-
-    // Expiry: an expired proposal is not prepared; notify the counterparty.
-    if (now >= proposal.expiresAt) {
-      await this.expire(proposalId, now);
-      return { proposalId, status: 'expired', unsignedHex: '', signableInputs: [], sourceOutputs: [] };
-    }
-
-    // The sub is terminated (canceled) → the proposal is void, never prepared.
-    if (sub.stateOutpoint === null) {
-      await this.void(proposalId, now, 'subscription terminated');
-      return { proposalId, status: 'void', unsignedHex: '', signableInputs: [], sourceOutputs: [] };
-    }
-
-    // Rebuild the tx against the live outpoints. The builder re-reads the covenant
-    // UTXOs; a `setPkh`/intervening spend between propose and prepare is picked up
-    // here (the whole point of rebuild-not-replay). No keys — the relay holds none.
-    let built: BuiltMutual;
-    try {
-      built = await this.rebuild(sub, proposal.kind, proposal.proposedTerms, {
-        now,
-        initiatorInput: input.initiatorInput,
-        counterpartyInput: input.counterpartyInput,
-        newAssetInputs: input.newAssetInputs,
-      });
-    } catch (error) {
-      // No live covenant UTXO (an intervening spend invalidated the sub) → void.
-      this.logger.warn(`relay: rebuild failed for proposal ${proposalId}: ${(error as Error).message}`);
-      await this.void(proposalId, now, (error as Error).message);
-      return { proposalId, status: 'void', unsignedHex: '', signableInputs: [], sourceOutputs: [] };
-    }
-
-    // Nothing is signed yet: the status stays `pending` until `broadcast`.
-    return {
-      proposalId,
-      status: 'pending',
-      unsignedHex: built.hex,
-      signableInputs: built.signableInputs,
-      sourceOutputs: built.sourceOutputs,
-    };
   }
 
   /**
@@ -463,23 +357,6 @@ export class MutualConsentService {
   /** A P2PKH locking bytecode for a 20-byte pkh (the presence-input lock). */
   private p2pkhLock(pkh: Uint8Array): Uint8Array {
     return Uint8Array.from([0x76, 0xa9, 0x14, ...pkh, 0x88, 0xac]);
-  }
-
-  /** Rebuild the tx against the live outpoints (never replay stored bytes). */
-  private rebuild(
-    sub: Subscription,
-    kind: ProposalKind,
-    terms: ProposedTerms,
-    options: {
-      now: number;
-      initiatorInput: CounterpartyInput;
-      counterpartyInput: CounterpartyInput;
-      newAssetInputs?: NewAssetInput[];
-    },
-  ): Promise<BuiltMutual> {
-    return kind === 'migrate'
-      ? buildMigrate(this.provider, sub, terms, options)
-      : buildModify(this.provider, sub, terms, options);
   }
 
   /** Mark a proposal void and notify both parties. */

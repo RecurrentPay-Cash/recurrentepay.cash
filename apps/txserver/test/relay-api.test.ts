@@ -230,36 +230,6 @@ describe('Relay API', () => {
       .expect(404);
   });
 
-  it('rejects an unauthenticated prepare with 401', async () => {
-    const created = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/proposals`)
-      .set('Authorization', `Bearer ${aToken}`)
-      .send({ kind: 'modify', terms: { amountNext: '20', periodNext: DAY } })
-      .expect(201);
-
-    await request(app.getHttpServer())
-      .post(`/proposals/${created.body.id}/prepare`)
-      .send({})
-      .expect(401);
-  });
-
-  it('rejects a non-party prepare with 404 (IDOR)', async () => {
-    const created = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/proposals`)
-      .set('Authorization', `Bearer ${aToken}`)
-      .send({ kind: 'modify', terms: { amountNext: '20', periodNext: DAY } })
-      .expect(201);
-
-    await request(app.getHttpServer())
-      .post(`/proposals/${created.body.id}/prepare`)
-      .set('Authorization', `Bearer ${cToken}`)
-      .send({
-        initiatorInput: { txid: 'aa'.repeat(32), vout: 0, satoshis: '1000000', lockingBytecode: '76a914' + A_PKH + '88ac' },
-        counterpartyInput: { txid: 'bb'.repeat(32), vout: 0, satoshis: '1000000', lockingBytecode: '76a914' + B_PKH + '88ac' },
-      })
-      .expect(404);
-  });
-
   it('rejects a non-party broadcast with 404 (IDOR)', async () => {
     const created = await request(app.getHttpServer())
       .post(`/subscriptions/${STATE_CAT}/proposals`)
@@ -287,24 +257,6 @@ describe('Relay API', () => {
       .expect(404);
   });
 
-  it('rejects a prepare by the initiator with 404 (only the counterparty may prepare)', async () => {
-    const created = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/proposals`)
-      .set('Authorization', `Bearer ${aToken}`)
-      .send({ kind: 'modify', terms: { amountNext: '20', periodNext: DAY } })
-      .expect(201);
-
-    // A is the initiator; preparing is the counterparty's (B's) job.
-    await request(app.getHttpServer())
-      .post(`/proposals/${created.body.id}/prepare`)
-      .set('Authorization', `Bearer ${aToken}`)
-      .send({
-        initiatorInput: { txid: 'aa'.repeat(32), vout: 0, satoshis: '1000000', lockingBytecode: '76a914' + A_PKH + '88ac' },
-        counterpartyInput: { txid: 'bb'.repeat(32), vout: 0, satoshis: '1000000', lockingBytecode: '76a914' + B_PKH + '88ac' },
-      })
-      .expect(404);
-  });
-
   it('rejects a revoke by the counterparty with 404 (only the initiator may revoke)', async () => {
     const created = await request(app.getHttpServer())
       .post(`/subscriptions/${STATE_CAT}/proposals`)
@@ -316,54 +268,6 @@ describe('Relay API', () => {
       .post(`/proposals/${created.body.id}/revoke`)
       .set('Authorization', `Bearer ${bToken}`)
       .expect(404);
-  });
-
-  it('strips a privateKey from the prepare body (never reaches the builder)', async () => {
-    const created = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/proposals`)
-      .set('Authorization', `Bearer ${aToken}`)
-      .send({ kind: 'modify', terms: { amountNext: '20', periodNext: DAY } })
-      .expect(201);
-
-    // The relay service is a stub in this suite; a key in the body must not cause
-    // a 400 or be forwarded. The request reaches the service (which throws on the
-    // stubbed provider), proving the key was dropped and never validated/used.
-    const res = await request(app.getHttpServer())
-      .post(`/proposals/${created.body.id}/prepare`)
-      .set('Authorization', `Bearer ${bToken}`)
-      .send({
-        initiatorInput: {
-          txid: 'aa'.repeat(32),
-          vout: 0,
-          satoshis: '1000000',
-          lockingBytecode: '76a914' + A_PKH + '88ac',
-          privateKey: '11'.repeat(32),
-        },
-        counterpartyInput: {
-          txid: 'bb'.repeat(32),
-          vout: 0,
-          satoshis: '1000000',
-          lockingBytecode: '76a914' + B_PKH + '88ac',
-          privateKey: '22'.repeat(32),
-        },
-      });
-    // The whitelist drops `privateKey`; the call proceeds to the service (which
-    // fails on the stubbed provider) rather than 400-ing on the extra field.
-    expect(res.status).not.toBe(400);
-  });
-
-  it('rejects a prepare with a malformed presence input with 400', async () => {
-    const created = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/proposals`)
-      .set('Authorization', `Bearer ${aToken}`)
-      .send({ kind: 'modify', terms: { amountNext: '20', periodNext: DAY } })
-      .expect(201);
-
-    await request(app.getHttpServer())
-      .post(`/proposals/${created.body.id}/prepare`)
-      .set('Authorization', `Bearer ${bToken}`)
-      .send({ initiatorInput: { txid: 'not-a-txid', vout: 0, satoshis: '1', lockingBytecode: '76a914' + A_PKH + '88ac' } })
-      .expect(400);
   });
 
   it('rejects a broadcast with a non-hex signedHex with 400', async () => {
@@ -378,5 +282,19 @@ describe('Relay API', () => {
       .set('Authorization', `Bearer ${bToken}`)
       .send({ signedHex: 'not-hex' })
       .expect(400);
+  });
+
+  it('exposes no prepare route (the app builds the mutual tx itself)', async () => {
+    const created = await request(app.getHttpServer())
+      .post(`/subscriptions/${STATE_CAT}/proposals`)
+      .set('Authorization', `Bearer ${aToken}`)
+      .send({ kind: 'modify', terms: { amountNext: '20', periodNext: DAY } })
+      .expect(201);
+
+    await request(app.getHttpServer())
+      .post(`/proposals/${created.body.id}/prepare`)
+      .set('Authorization', `Bearer ${bToken}`)
+      .send({})
+      .expect(404);
   });
 });

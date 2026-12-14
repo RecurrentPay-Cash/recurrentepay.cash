@@ -4,11 +4,14 @@
  *
  * Authenticated, party-scoped routes:
  *   POST /subscriptions/:stateCategory/proposals   — initiate a modify/migrate
- *   POST /proposals/:id/prepare                     — the counterparty prepares (unsigned)
  *   POST /proposals/:id/broadcast                   — the counterparty relays a client-signed tx
  *   POST /proposals/:id/revoke                      — the initiator revokes
  *   GET  /proposals/:id                             — read a proposal
  *   GET  /subscriptions/:stateCategory/proposals    — list a sub's proposals
+ *
+ * There is no `prepare` route: the **app** builds and signs the mutual tx (both
+ * parties' presence inputs) and the relay only verifies + broadcasts the signed
+ * hex. The server never returns an unsigned tx to a client.
  *
  * A non-party caller gets a 404 (never a 403 that leaks existence); an
  * unauthenticated caller gets a 401 from the guard.
@@ -31,10 +34,8 @@ import type { ProposalKind, ProposedTerms } from '../db/mutual-consent-proposal.
 import {
   MutualConsentService,
   type BroadcastResult,
-  type PrepareResult,
   type ProposalView,
 } from './mutual-consent.service.js';
-import type { CounterpartyInput, NewAssetInput } from './mutual-consent-builder.js';
 
 /** The body of a `propose` request. */
 interface ProposeBody {
@@ -42,35 +43,10 @@ interface ProposeBody {
   terms?: ProposedTerms;
 }
 
-/** The body of a `prepare` request (the counterparty's input details). */
-interface PrepareBody {
-  /** The initiator's presence UTXO (pays the fee). */
-  initiatorInput?: RawInput;
-  /** The counterparty's presence UTXO (assembled at prepare time). */
-  counterpartyInput?: RawInput;
-  /** `migrate` only: the new-category token UTXO(s) that fund the swap. */
-  newAssetInputs?: RawInput[];
-}
-
 /** The body of a `broadcast` request (the client-signed tx). */
 interface BroadcastBody {
-  /** The fully-signed tx hex the client produced from `prepare`'s `unsignedHex`. */
+  /** The fully-signed tx hex the client built and signed. */
   signedHex?: string;
-}
-
-/**
- * A raw presence input. **Whitelisted**: only these fields are read, so a stray
- * `privateKey` (or any other field) in the body is dropped and can never reach the
- * builder. The relay never accepts signing material.
- */
-interface RawInput {
-  txid?: string;
-  vout?: number;
-  satoshis?: string | number;
-  lockingBytecode?: string;
-  /** `migrate` funding inputs only. */
-  category?: string;
-  amount?: string | number;
 }
 
 @Controller()
@@ -100,31 +76,6 @@ export class RelayController {
       callerPkh: pkh,
       kind,
       terms,
-      now: Math.floor(Date.now() / 1000),
-    });
-  }
-
-  /**
-   * The counterparty prepares: the relay rebuilds the tx against the current
-   * outpoints and returns the **unsigned** template + `signableInputs` +
-   * `sourceOutputs` (one per input, in tx order) for WizardConnect. No broadcast —
-   * the client signs the presence inputs and calls `broadcast`.
-   */
-  @Post('proposals/:id/prepare')
-  async prepare(
-    @Req() request: AuthedRequest,
-    @Param('id', ParseIntPipe) id: number,
-    @Body() body: PrepareBody,
-  ): Promise<PrepareResult> {
-    const pkh = this.guard.caller(request);
-    await this.assertCounterparty(id, pkh);
-
-    return this.relay.prepare({
-      proposalId: id,
-      callerPkh: pkh,
-      initiatorInput: parseInput(body?.initiatorInput, 'initiatorInput'),
-      counterpartyInput: parseInput(body?.counterpartyInput, 'counterpartyInput'),
-      newAssetInputs: parseNewAssetInputs(body?.newAssetInputs),
       now: Math.floor(Date.now() / 1000),
     });
   }
@@ -229,59 +180,4 @@ function parseTerms(value: unknown): ProposedTerms {
     throw new BadRequestException('terms is required');
   }
   return value as ProposedTerms;
-}
-
-/** Parse an API-supplied presence input into a `CounterpartyInput`. */
-function parseInput(value: unknown, field: string): CounterpartyInput {
-  if (value === null || typeof value !== 'object') {
-    throw new BadRequestException(`${field} is required`);
-  }
-  const raw = value as RawInput;
-  if (typeof raw.txid !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.txid)) {
-    throw new BadRequestException(`${field}.txid must be a 64-char hex txid`);
-  }
-  if (!Number.isInteger(raw.vout) || (raw.vout as number) < 0) {
-    throw new BadRequestException(`${field}.vout must be a non-negative integer`);
-  }
-  let satoshis: bigint;
-  try {
-    satoshis = BigInt(raw.satoshis as string | number);
-  } catch {
-    throw new BadRequestException(`${field}.satoshis must be an integer`);
-  }
-  if (satoshis <= 0n) throw new BadRequestException(`${field}.satoshis must be positive`);
-  if (typeof raw.lockingBytecode !== 'string' || !/^[0-9a-f]+$/i.test(raw.lockingBytecode)) {
-    throw new BadRequestException(`${field}.lockingBytecode must be hex`);
-  }
-  return {
-    txid: raw.txid.toLowerCase(),
-    vout: raw.vout as number,
-    satoshis,
-    lockingBytecode: raw.lockingBytecode.toLowerCase(),
-  };
-}
-
-/** Parse the `migrate` new-asset funding inputs (whitelisted fields only). */
-function parseNewAssetInputs(value: unknown): NewAssetInput[] {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) {
-    throw new BadRequestException('newAssetInputs must be an array');
-  }
-  return value.map((entry, index) => {
-    const base = parseInput(entry, `newAssetInputs[${index}]`);
-    const raw = entry as RawInput;
-    if (typeof raw.category !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.category)) {
-      throw new BadRequestException(`newAssetInputs[${index}].category must be a 32-byte category hex`);
-    }
-    let amount: bigint;
-    try {
-      amount = BigInt(raw.amount as string | number);
-    } catch {
-      throw new BadRequestException(`newAssetInputs[${index}].amount must be an integer`);
-    }
-    if (amount <= 0n) {
-      throw new BadRequestException(`newAssetInputs[${index}].amount must be positive`);
-    }
-    return { ...base, category: raw.category.toLowerCase(), amount };
-  });
 }

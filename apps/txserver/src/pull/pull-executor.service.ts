@@ -1,8 +1,12 @@
 /**
  * Pull executor (task 8.5, spec § Due-pull execution, § Operational safety,
- * § Platform authorization).
+ * § Platform authorization; add-app-side-tx task 4.1).
  *
- * Builds and broadcasts the `pull` transaction for a due subscription:
+ * Builds and broadcasts the `pull` transaction for a due subscription. The tx
+ * layout and the fee/change decision come from the **shared builder**
+ * (`shared`: `readCovenant` + `planPull` + `buildAction`) — the same code the web
+ * app uses, so an app-built tx and a server-built tx for the same state + action
+ * are byte-identical.
  *
  *   n = truncate((now − lastPeriodTime) / period)
  *   spendable = escrow − SEED
@@ -23,39 +27,26 @@
  * records a `pull` row before broadcasting, so two cycles racing on the same
  * boundary broadcast exactly once (spec § Operational safety — double-pull
  * prevention). The `pull` table's unique index on `(subscription_id,
- * broadcast_at)` extends the guard across processes: a second instance's insert
- * fails and it skips. The in-process chain is still per-process only.
+ * broadcast_at)` extends the guard across processes.
  *
  * Broadcast path: the executor broadcasts through the CashScript `NetworkProvider`
- * (`sendRawTransaction`) — the same provider it builds with, so the built tx is
- * validated against the covenant before it leaves. `ChainWatcher.broadcast` was
- * removed as dead code: routing through it would mean building with one provider
- * and broadcasting through another, duplicating the txid/validation logic for no
- * benefit. The watcher stays read-only (subscribe/read/change notifications).
+ * (`sendRawTransaction`) — the same provider it reads the covenant with.
  */
 import { Inject, Injectable, Logger } from '@nestjs/common';
+import type { NetworkProvider } from 'cashscript';
+import { hexToBin, sha256 } from '@bitauth/libauth';
 import {
-  Contract,
-  SignatureTemplate,
-  TransactionBuilder,
-  type NetworkProvider,
-  type Output,
-  type SpendableUtxo,
-  type Unlocker,
-} from 'cashscript';
-import { binToHex, hexToBin, sha256 } from '@bitauth/libauth';
-import artifact from 'contracts/artifacts/token-subscription.artifact.js';
-import {
-  decodeCommitment,
-  encodeCommitment,
-  settle,
-  toInternalCategory,
-  SEED,
+  buildAction,
+  planPull,
+  readCovenant,
+  type SpendInput,
   type SubscriptionState,
+  type UtxoLike,
 } from 'shared';
 import type { Subscription } from '../db/subscription.entity.js';
 import { PullRepository } from './pull.repository.js';
 import { SubscriptionRepository } from '../subscription/subscription.repository.js';
+import { signServiceInput } from './sign-built.js';
 
 /** The platform service key/pkh (env-only in production). */
 export interface PullExecutorConfig {
@@ -85,6 +76,10 @@ export interface BuiltPull {
   fee: bigint;
   /** The state written back on the state output. */
   nextState: SubscriptionState;
+  /** The state's new settlement anchor (the txserver row's `lastPeriodTime`). */
+  lastPeriodTime: number;
+  /** The escrow left on the covenant after the settlement. */
+  escrow: bigint;
 }
 
 export interface PullResult {
@@ -96,9 +91,6 @@ export interface PullResult {
   gross: bigint;
   fee: bigint;
 }
-
-/** Satoshis parked on each covenant UTXO (token dust limit is 1000, commitment pushes it higher). */
-const COVENANT_SATS = 20_000n;
 
 @Injectable()
 export class PullExecutorService {
@@ -116,107 +108,45 @@ export class PullExecutorService {
   /**
    * Build the signed pull transaction for a due subscription.
    *
-   * Reads the covenant's UTXOs from the provider, derives the escrow exactly as
-   * the contract does (co-created funds UTXO, seed excluded), settles every
-   * coverable period, and assembles the fixed output layout. Throws when the
-   * subscription is not due or the escrow cannot cover a period — the caller
-   * treats that as "no pull".
+   * Reads the covenant's UTXOs from the provider (state NFT + co-created escrow),
+   * plans the settlement with the shared builder, and signs the platform's
+   * presence/fee input. Throws when the subscription is not due or the escrow
+   * cannot cover a period — the caller treats that as "no pull".
    */
   async buildPull(sub: Subscription, options: BuildPullOptions): Promise<BuiltPull> {
     const now = options.now;
     const feeRate = options.feeRate ?? 1;
     const covenantAddress = sub.covenantAddress();
 
-    const utxos = await this.provider.getUtxosForLockingBytecode(covenantAddress);
-    const stateUtxo = utxos.find(
-      (u) => u.token?.category === sub.stateCategory && u.token.nft !== undefined,
-    );
-    if (stateUtxo === undefined) throw new Error(`pull: no state UTXO for ${sub.stateCategory}`);
-
-    const state = decodeCommitment(hexToBin(stateUtxo.token!.nft!.commitment));
-    const escrowUtxo = utxos.find(
-      (u) =>
-        u.token?.category === sub.fundsCategory &&
-        u.txid === stateUtxo.txid &&
-        u.lockingBytecode === covenantAddress,
-    );
-    if (escrowUtxo === undefined) {
-      throw new Error(`pull: no co-created escrow for ${sub.stateCategory}`);
-    }
-    const escrow = escrowUtxo.token!.amount;
-
-    const spendable = escrow - SEED;
-    const settlement = settle(state, spendable, now);
-    if (settlement.m <= 0n) {
-      throw new Error(
-        `pull: subscription ${sub.stateCategory} is not due (escrow ${escrow} does not cover a period at ${now})`,
-      );
-    }
-
-    const contract = this.contract(sub.stateCategory);
-    const unlock = contract.unlock as unknown as Record<string, () => Unlocker>;
-    const nextState: SubscriptionState = {
-      ...state,
-      amount: settlement.newAmount,
-      period: settlement.newPeriod,
-      lastPeriodTime: settlement.newLastPeriodTime,
-    };
-
-    const tx = new TransactionBuilder({ provider: this.provider }).setLocktime(now);
-    tx.addInput(stateUtxo, unlock['pull']!());
-    tx.addInput(escrowUtxo, unlock['pull']!());
-
-    const fundsCategory = sub.fundsCategory;
-    // The covenant's P2SH32 locking bytecode (NOT the ASM artifact bytecode).
-    const covenantLock = hexToBin(contract.lockingBytecode);
-
-    // 0 supportee, 1 service, 2 state, 3 funds — fixed indices (contract `pull`).
-    const outputs: Output[] = [
-      {
-        to: p2pkhLock(state.supporteePkh),
-        amount: COVENANT_SATS,
-        token: { category: fundsCategory, amount: settlement.paid },
-      },
-      {
-        to: p2pkhLock(state.servicePkh),
-        amount: COVENANT_SATS,
-        token: { category: fundsCategory, amount: settlement.fee },
-      },
-      {
-        to: covenantLock,
-        amount: COVENANT_SATS,
-        token: {
-          category: sub.stateCategory,
-          amount: 0n,
-          nft: { capability: 'mutable', commitment: binToHex(encodeCommitment(nextState)) },
-        },
-      },
-      {
-        to: covenantLock,
-        amount: COVENANT_SATS,
-        token: { category: fundsCategory, amount: escrow - settlement.gross },
-      },
-    ];
-    tx.addOutputs(outputs);
+    const covenantUtxos = await this.readCovenantUtxos(sub, covenantAddress);
+    const view = readCovenant(covenantUtxos, sub.stateCategory);
+    const plan = planPull(view, now);
 
     // Platform authorization: a service-address presence input (spec § Platform
     // authorization). The service key also pays the fee and receives BCH change.
     // The input is a REAL service UTXO read from the provider — never fabricated:
-    // a made-up outpoint would be rejected by a real node. If the service address
-    // holds no UTXO, the pull fails loudly (the platform must fund its fee key).
-    const serviceLock = this.serviceLock();
-    const serviceUtxo = await this.serviceUtxo(serviceLock);
-    tx.addInput(serviceUtxo, this.serviceTemplate().unlockP2PKH());
-    tx.addBchChangeOutputIfNeeded({ to: serviceLock, feeRate });
+    // a made-up outpoint would be rejected by a real node.
+    const serviceInput = await this.serviceInput();
+    const built = buildAction({
+      plan,
+      stateCategory: sub.stateCategory,
+      provider: this.provider,
+      inputs: [serviceInput],
+      feeRate,
+    });
+    // The server holds the service key: sign the platform presence input.
+    const hex = signServiceInput(built, serviceInput, this.serviceKey());
 
-    const hex = tx.build();
+    const nextState = plan.nextState as SubscriptionState;
     return {
       hex,
       txid: txidOf(hex),
-      periodsSettled: settlement.m,
-      gross: settlement.gross,
-      fee: settlement.fee,
+      periodsSettled: plan.settlement!.m,
+      gross: plan.settlement!.gross,
+      fee: plan.settlement!.fee,
       nextState,
+      lastPeriodTime: nextState.lastPeriodTime,
+      escrow: plan.escrow!,
     };
   }
 
@@ -306,6 +236,29 @@ export class PullExecutorService {
     this.logger.log(
       `pull broadcast for ${sub.stateCategory}: ${txid} (m=${built.periodsSettled}, gross=${built.gross}, fee=${built.fee})`,
     );
+    // Cache the new anchor/escrow so the derived-state reads stay exact.
+    await this.subscriptions.upsert({
+      stateCategory: sub.stateCategory,
+      stateOutpoint: sub.stateOutpoint,
+      escrowOutpoint: sub.escrowOutpoint,
+      assetType: sub.assetType,
+      fundsCategory: sub.fundsCategory,
+      mode: sub.mode,
+      supporterPkh: sub.supporterPkh,
+      supporteePkh: sub.supporteePkh,
+      servicePkh: sub.servicePkh,
+      amount: built.nextState.amount,
+      amountNext: built.nextState.amountNext,
+      period: built.nextState.period,
+      periodNext: built.nextState.periodNext,
+      lastPeriodTime: built.lastPeriodTime,
+      escrowBalance: built.escrow,
+      status: sub.status,
+      nextPaymentAt: built.lastPeriodTime + built.nextState.period,
+      oraclePkHash: sub.oraclePkHash,
+      oraclePubkey: sub.oraclePubkey,
+      lastRate: sub.lastRate,
+    });
     return {
       broadcast: true,
       txid,
@@ -315,26 +268,21 @@ export class PullExecutorService {
     };
   }
 
-  /** The contract instance for a state category (display order in, internal arg). */
-  private contract(stateCategory: string): Contract {
-    return new Contract(artifact, [toInternalCategory(stateCategory)], {
-      provider: this.provider,
-      contractType: 'p2sh32',
-    });
-  }
-
-  private serviceTemplate(): SignatureTemplate {
-    if (this.config.serviceKey === undefined || this.config.serviceKey === '') {
-      throw new Error('pull: SERVICE_KEY is not configured');
-    }
-    return new SignatureTemplate(hexToBin(this.config.serviceKey));
-  }
-
-  private serviceLock(): Uint8Array {
-    if (this.config.servicePkh === undefined || this.config.servicePkh === '') {
-      throw new Error('pull: SERVICE_PKH is not configured');
-    }
-    return p2pkhLock(hexToBin(this.config.servicePkh));
+  /** The covenant's UTXOs from the provider, in the shared builder's shape. */
+  private async readCovenantUtxos(
+    sub: Subscription,
+    covenantAddress: string,
+  ): Promise<UtxoLike[]> {
+    const utxos = await this.provider.getUtxosForLockingBytecode(covenantAddress);
+    return utxos.map((utxo) => ({
+      txid: utxo.txid,
+      vout: utxo.vout,
+      satoshis: utxo.satoshis,
+      // The shared builder's escrow-identity check compares this to the covenant
+      // P2SH32 lock. A provider that omits it (the mock) is trusted.
+      lockingBytecode: utxo.lockingBytecode ?? covenantAddress,
+      ...(utxo.token === undefined ? {} : { token: utxo.token }),
+    }));
   }
 
   /**
@@ -346,23 +294,39 @@ export class PullExecutorService {
    * fee; the largest one is picked to minimize the change output. Throws when the
    * service address holds nothing (the platform must fund its fee key).
    */
-  private async serviceUtxo(lock: Uint8Array): Promise<SpendableUtxo> {
+  private async serviceInput(): Promise<SpendInput> {
+    const lock = this.serviceLock();
     const utxos = await this.provider.getUtxosForLockingBytecode(lock);
     if (utxos.length === 0) {
       throw new Error('pull: no service UTXOs to pay the fee');
     }
-    return utxos.reduce((best, u) => (u.satoshis > best.satoshis ? u : best));
+    const best = utxos.reduce((pick, u) => (u.satoshis > pick.satoshis ? u : pick));
+    return {
+      txid: best.txid,
+      vout: best.vout,
+      satoshis: best.satoshis,
+      // The provider may omit the lock (the mock does); fall back to the derived one.
+      lockingBytecode: best.lockingBytecode ?? lock,
+    };
   }
-}
 
-/** A P2PKH locking bytecode for a 20-byte pkh. */
-function p2pkhLock(pkh: Uint8Array): Uint8Array {
-  return Uint8Array.from([0x76, 0xa9, 0x14, ...pkh, 0x88, 0xac]);
+  private serviceKey(): Uint8Array {
+    if (this.config.serviceKey === undefined || this.config.serviceKey === '') {
+      throw new Error('pull: SERVICE_KEY is not configured');
+    }
+    return hexToBin(this.config.serviceKey);
+  }
+
+  private serviceLock(): string {
+    if (this.config.servicePkh === undefined || this.config.servicePkh === '') {
+      throw new Error('pull: SERVICE_PKH is not configured');
+    }
+    return '76a914' + this.config.servicePkh.toLowerCase() + '88ac';
+  }
 }
 
 /** The txid of a raw transaction hex (double-sha256, reversed). */
 export function txidOf(hex: string): string {
-  const bytes = hexToBin(hex);
-  const digest = sha256.hash(sha256.hash(bytes));
+  const digest = sha256.hash(sha256.hash(hexToBin(hex)));
   return Buffer.from(Uint8Array.from([...digest].reverse())).toString('hex');
 }

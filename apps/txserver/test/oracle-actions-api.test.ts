@@ -9,14 +9,15 @@
  * `MockNetworkProvider` seeded exactly like the service-level VM tests. The oracle
  * HTTP client is mocked, so no test touches the network.
  *
+ * Since `add-app-side-tx` the app builds and broadcasts the user actions itself over
+ * Electrum WebSocket. What remains server-side are the **relay** routes (a
+ * client-signed tx is verified then broadcast — never re-signed) and the
+ * service **`oracle-migrate`** recovery path.
+ *
  * Coverage:
  *   1. Auth: unauthenticated → 401; a non-supporter party → 404 (IDOR-safe).
- *   2. Prepare does not broadcast; the unsigned hex is not VM-valid.
- *   3. Broadcast relays a client-signed tx; a tampered/unsigned hex is rejected.
- *   4. Whitelist: an extra `privateKey` in the body is dropped, never echoed.
- *   5. Reactivate: prepare requires ≥1 fundingInput (400); happy path + broadcast.
- *   6. Migrate: mutual prepare (party-scoped) + service `oracle-migrate` updates the row.
- *   7. Malformed supporterInput/fundingInputs → 400.
+ *   2. Broadcast relays a client-signed tx; an unsigned placeholder is rejected.
+ *   3. Service `oracle-migrate` updates the row; a bad pubkey → 400.
  */
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -25,7 +26,15 @@ import request from 'supertest';
 import { binToHex, decodeTransaction, hexToBin, secp256k1, sha256 } from '@bitauth/libauth';
 import { MockNetworkProvider, SignatureTemplate, utils } from 'cashscript';
 import artifact from 'contracts/artifacts/oracle-subscription.artifact.js';
-import { covenantLockingBytecode, oracle, reverseCategory } from 'shared';
+import {
+  buildAction,
+  covenantLockingBytecode,
+  oracle,
+  planOracleWithdraw,
+  readOracleCovenant,
+  reverseCategory,
+  type SpendInput,
+} from 'shared';
 import { Subscription } from '../src/db/subscription.entity.js';
 import { OracleMessage } from '../src/db/oracle-message.entity.js';
 import { AutoCancelPolicy } from '../src/db/auto-cancel-policy.entity.js';
@@ -139,6 +148,15 @@ function signMessage(message: string): string {
   );
 }
 
+/**
+ * A real Schnorr signature over a GP message stamped for the current period —
+ * this test's oracle key signing exactly what the mocked HTTP client serves.
+ */
+function oracleSigForNow(): Uint8Array {
+  const message = hexToBin(freshMessageHex());
+  return secp256k1.signMessageHashSchnorr(ORACLE_PRIV, gpMessageDigest(message)) as Uint8Array;
+}
+
 function mockHttp(message: string, signature = signMessage(message)): OracleHttpClient {
   return async () => ({
     ok: true,
@@ -243,6 +261,52 @@ describe('Oracle actions API', () => {
   }
   function supporteeInput() {
     return { txid: SUPPORTEE_TXID, vout: 0, satoshis: '1000000', lockingBytecode: SUPPORTEE_LOCK };
+  }
+
+  /**
+   * Produce the **client-signed** withdraw hex (the app path).
+   *
+   * The app builds with the shared builder (`planOracleWithdraw` + `buildAction`);
+   * here the ServiceKey-signed change input stands in for the app's own wallet
+   * fee input, because the oracle withdraw requires a service presence input the
+   * contract verifies. The tx is then signed exactly as a wallet would sign it.
+   */
+  async function clientSignedWithdraw(presence: ReturnType<typeof supporterInput>) {
+    const state = makeOracleState();
+    const now = Math.floor(Date.now() / 1000);
+    const oracleArgs = [oracleSigForNow(), hexToBin(freshMessageHex()), hexToBin(ORACLE_PUBKEY)];
+    const utxos = await provider.getUtxosForLockingBytecode(COVENANT_LOCK);
+    const plan = planOracleWithdraw(
+      readOracleCovenant(utxos, STATE_CAT),
+      now,
+      BigInt(PRICE),
+      oracleArgs,
+    );
+    const serviceInput: SpendInput = {
+      txid: SERVICE_TXID,
+      vout: 0,
+      satoshis: 1_000_000n,
+      lockingBytecode: SERVICE_LOCK,
+    };
+    const presenceInput: SpendInput = {
+      txid: presence.txid,
+      vout: presence.vout,
+      satoshis: BigInt(presence.satoshis),
+      lockingBytecode: presence.lockingBytecode,
+    };
+    const built = buildAction({
+      plan,
+      stateCategory: STATE_CAT,
+      asset: 'oracle',
+      provider,
+      inputs: [presenceInput, serviceInput],
+      change: serviceInput,
+    });
+    const signedHex = signPrepared(built.unsignedHex, built.signableInputs, {
+      [SUPPORTER_LOCK]: SUPPORTER_KEY,
+      [SERVICE_LOCK]: SERVICE_KEY,
+    });
+    return { signedHex, unsignedHex: built.unsignedHex };
   }
 
   beforeAll(async () => {
@@ -390,30 +454,6 @@ describe('Oracle actions API', () => {
   // 1. Auth
   // ---------------------------------------------------------------------------
 
-  it('rejects an unauthenticated withdraw prepare with 401', async () => {
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw/prepare`)
-      .send({ supporterInput: supporterInput() })
-      .expect(401);
-  });
-
-  it('rejects an unauthenticated reactivate prepare with 401', async () => {
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/reactivate/prepare`)
-      .send({ fundingInputs: [supporterInput()] })
-      .expect(401);
-  });
-
-  it('rejects an unauthenticated migrate prepare with 401', async () => {
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/migrate/prepare`)
-      .send({ newOraclePubkey: NEW_ORACLE_PUBKEY, mode: 'mutual' })
-      .expect(401);
-  });
-
   it('rejects an unauthenticated oracle-migrate with 401', async () => {
     await seedRow();
     await request(app.getHttpServer())
@@ -422,37 +462,12 @@ describe('Oracle actions API', () => {
       .expect(401);
   });
 
-  it('returns 404 (not 403) for a non-supporter on withdraw prepare — no existence leak', async () => {
+  it('returns 404 for a stranger on migrate broadcast and oracle-migrate', async () => {
     await seedRow();
-    // The supportee is a party but not the supporter → 404.
     await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw/prepare`)
-      .set('Authorization', `Bearer ${supporteeToken}`)
-      .send({ supporterInput: supporterInput() })
-      .expect(404);
-    // A stranger → 404.
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw/prepare`)
+      .post(`/subscriptions/${STATE_CAT}/migrate/broadcast`)
       .set('Authorization', `Bearer ${strangerToken}`)
-      .send({ supporterInput: supporterInput() })
-      .expect(404);
-  });
-
-  it('returns 404 for a non-supporter on reactivate prepare', async () => {
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/reactivate/prepare`)
-      .set('Authorization', `Bearer ${supporteeToken}`)
-      .send({ fundingInputs: [supporterInput()] })
-      .expect(404);
-  });
-
-  it('returns 404 for a stranger on migrate prepare and oracle-migrate', async () => {
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/migrate/prepare`)
-      .set('Authorization', `Bearer ${strangerToken}`)
-      .send({ newOraclePubkey: NEW_ORACLE_PUBKEY, mode: 'mutual' })
+      .send({ signedHex: '00' })
       .expect(404);
     await request(app.getHttpServer())
       .post(`/subscriptions/${STATE_CAT}/oracle-migrate`)
@@ -461,85 +476,31 @@ describe('Oracle actions API', () => {
       .expect(404);
   });
 
-  it('returns 404 for a non-supporter on withdraw broadcast', async () => {
+  it('returns 404 for a non-supporter on withdraw broadcast (reactivate too)', async () => {
     await seedRow();
     await request(app.getHttpServer())
       .post(`/subscriptions/${STATE_CAT}/withdraw/broadcast`)
       .set('Authorization', `Bearer ${supporteeToken}`)
       .send({ signedHex: '00' })
       .expect(404);
+    await request(app.getHttpServer())
+      .post(`/subscriptions/${STATE_CAT}/reactivate/broadcast`)
+      .set('Authorization', `Bearer ${supporteeToken}`)
+      .send({ signedHex: '00' })
+      .expect(404);
   });
 
   // ---------------------------------------------------------------------------
-  // 2. Prepare does not broadcast
+  // 2. Broadcast relays a client-signed tx
   // ---------------------------------------------------------------------------
 
-  it('withdraw prepare returns unsigned hex + signableInputs and broadcasts nothing', async () => {
-    // The covenant retains `(owedPreSettle − gross) + DUST`; the supporter takes
-    // the rest. `owedPreSettle = gpp·(n + modeB)` — with amount 100 cents and
-    // PRICE 50_000 the entitlement is ~200k sats/period, so the balance must
-    // cover it. Seed a balance well above the reserved amount.
+  it('withdraw broadcast relays a client-signed tx and rejects an unsigned placeholder', async () => {
     seedChain(makeOracleState(), 100_000_000n);
     await seedRow();
 
-    const res = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ supporterInput: supporterInput() })
-      .expect(201);
-
-    expect(res.body.unsignedHex).toMatch(/^[0-9a-f]+$/);
-    expect(res.body.signableInputs).toHaveLength(1);
-    expect(res.body.signableInputs[0]).toMatchObject({
-      lockingBytecode: SUPPORTER_LOCK,
-      satoshis: '1000000',
-      address: 'bchtest:qr78y59zz80dm3cwuk388r097pupwdguaugjl6473v',
-    });
-    // The server never broadcasts an unsigned tx.
-    expect(broadcastCount).toBe(0);
-
-    // `sourceOutputs` is positional — one per tx input, in tx order. The covenant
-    // input (state NFT + sats) is first; the supporter presence input is second.
-    const decoded = decodeTransaction(hexToBin(res.body.unsignedHex));
-    if (typeof decoded === 'string') throw new Error(decoded);
-    expect(res.body.sourceOutputs).toHaveLength(decoded.inputs.length);
-    expect(res.body.sourceOutputs[0]).toMatchObject({
-      outpointTransactionHash: CO_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '100000000',
-    });
-    expect(res.body.sourceOutputs[0].token.category).toBe(STATE_CAT);
-    expect(res.body.sourceOutputs[0].token.nft.capability).toBe('mutable');
-    expect(res.body.sourceOutputs[1]).toMatchObject({
-      outpointTransactionHash: SUPPORTER_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '1000000',
-    });
-
-    // The unsigned hex is a template, not a valid tx: the placeholder presence
-    // input has an empty signature, so the VM rejects it.
-    await expect(provider.sendRawTransaction(res.body.unsignedHex)).rejects.toThrow();
-  });
-
-  // ---------------------------------------------------------------------------
-  // 3. Broadcast relays a client-signed tx
-  // ---------------------------------------------------------------------------
-
-  it('withdraw broadcast relays a client-signed tx and rejects a tampered one', async () => {
-    seedChain(makeOracleState(), 100_000_000n);
-    await seedRow();
-
-    const prepared = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ supporterInput: supporterInput() })
-      .expect(201);
-
-    const signed = signPrepared(prepared.body.unsignedHex, prepared.body.signableInputs, {
-      [SUPPORTER_LOCK]: SUPPORTER_KEY,
-    });
+    // The app builds the withdraw with the shared builder; the supporter signs.
+    const built = await clientSignedWithdraw(supporterInput());
+    const signed = built.signedHex;
 
     const broadcast = await request(app.getHttpServer())
       .post(`/subscriptions/${STATE_CAT}/withdraw/broadcast`)
@@ -559,7 +520,7 @@ describe('Oracle actions API', () => {
     await request(app.getHttpServer())
       .post(`/subscriptions/${STATE_CAT}/withdraw/broadcast`)
       .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ signedHex: prepared.body.unsignedHex })
+      .send({ signedHex: built.unsignedHex })
       .expect(500);
     // The provider was reached (the spend-check passed) but the VM rejected the
     // unsigned placeholder — the tx was never accepted as a broadcast.
@@ -567,139 +528,8 @@ describe('Oracle actions API', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // 4. Whitelist
+  // 3. Migrate
   // ---------------------------------------------------------------------------
-
-  it('drops an extra privateKey field from the prepare body (never echoed)', async () => {
-    seedChain(makeOracleState(), 100_000_000n);
-    await seedRow();
-
-    const res = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({
-        supporterInput: { ...supporterInput(), privateKey: '11'.repeat(32) },
-      })
-      .expect(201);
-
-    // The key is dropped by the whitelist and never surfaces in the response.
-    expect(JSON.stringify(res.body)).not.toContain('privateKey');
-    expect(res.body.signableInputs[0]).not.toHaveProperty('privateKey');
-  });
-
-  // ---------------------------------------------------------------------------
-  // 5. Reactivate
-  // ---------------------------------------------------------------------------
-
-  it('reactivate prepare requires at least one fundingInput (400)', async () => {
-    seedChain(makeOracleState(), 1_500n);
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/reactivate/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ fundingInputs: [] })
-      .expect(400);
-  });
-
-  it('reactivate prepare returns signableInputs and broadcast relays the signed tx', async () => {
-    // Paused: payable = gpp·n = 200_000, balance 2_000 < payable; the funder
-    // supplies ≥ gppNew (200k sats).
-    seedChain(makeOracleState(), 2_000n);
-    await seedRow();
-
-    const prepared = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/reactivate/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ fundingInputs: [supporterInput()] })
-      .expect(201);
-
-    expect(prepared.body.unsignedHex).toMatch(/^[0-9a-f]+$/);
-    expect(prepared.body.signableInputs.length).toBeGreaterThanOrEqual(1);
-    expect(prepared.body.signableInputs[0].address).toBe(
-      'bchtest:qr78y59zz80dm3cwuk388r097pupwdguaugjl6473v',
-    );
-
-    // `sourceOutputs` is positional: covenant state input, funder input, service input.
-    const decoded = decodeTransaction(hexToBin(prepared.body.unsignedHex));
-    if (typeof decoded === 'string') throw new Error(decoded);
-    expect(prepared.body.sourceOutputs).toHaveLength(decoded.inputs.length);
-    expect(prepared.body.sourceOutputs[0]).toMatchObject({
-      outpointTransactionHash: CO_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '2000',
-    });
-    expect(prepared.body.sourceOutputs[0].token.category).toBe(STATE_CAT);
-    expect(prepared.body.sourceOutputs[1]).toMatchObject({
-      outpointTransactionHash: SUPPORTER_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '1000000',
-    });
-
-    const signed = signPrepared(prepared.body.unsignedHex, prepared.body.signableInputs, {
-      [SUPPORTER_LOCK]: SUPPORTER_KEY,
-    });
-    const broadcast = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/reactivate/broadcast`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ signedHex: signed })
-      .expect(201);
-    expect(broadcast.body.txid).toMatch(/^[0-9a-f]{64}$/);
-  });
-
-  // ---------------------------------------------------------------------------
-  // 6. Migrate
-  // ---------------------------------------------------------------------------
-
-  it('migrate prepare (mutual) returns unsigned hex + two signableInputs', async () => {
-    seedChain(makeOracleState(), 10_000_000n);
-    await seedRow();
-
-    const res = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/migrate/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({
-        newOraclePubkey: NEW_ORACLE_PUBKEY,
-        mode: 'mutual',
-        supporterInput: supporterInput(),
-        counterpartyInput: supporteeInput(),
-      })
-      .expect(201);
-
-    expect(res.body.mode).toBe('mutual');
-    expect(res.body.unsignedHex).toMatch(/^[0-9a-f]+$/);
-    expect(res.body.signableInputs).toHaveLength(2);
-    // Each signable input carries the P2PKH address (the dapp maps it to an HD index).
-    expect(res.body.signableInputs.map((s: { address: string }) => s.address)).toEqual([
-      'bchtest:qr78y59zz80dm3cwuk388r097pupwdguaugjl6473v',
-      'bchtest:qpf3yc929gveug5v2d7l5skg904zclqlf5srkkj6wf',
-    ]);
-    // `sourceOutputs` is positional: covenant state input, then the two presence inputs.
-    const decoded = decodeTransaction(hexToBin(res.body.unsignedHex));
-    if (typeof decoded === 'string') throw new Error(decoded);
-    expect(res.body.sourceOutputs).toHaveLength(decoded.inputs.length);
-    expect(res.body.sourceOutputs[0]).toMatchObject({
-      outpointTransactionHash: CO_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '10000000',
-    });
-    expect(res.body.sourceOutputs[0].token.category).toBe(STATE_CAT);
-    expect(res.body.sourceOutputs[1]).toMatchObject({
-      outpointTransactionHash: SUPPORTER_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '1000000',
-    });
-    expect(res.body.sourceOutputs[2]).toMatchObject({
-      outpointTransactionHash: SUPPORTEE_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '1000000',
-    });
-    expect(res.body.newOraclePkHash).toBe(NEW_ORACLE_PKH);
-  });
 
   it('oracle-migrate (service recovery) broadcasts and updates the row oracle', async () => {
     seedChain(makeOracleState(), 10_000_000n);
@@ -719,51 +549,8 @@ describe('Oracle actions API', () => {
     expect(row?.oraclePubkey).toBe(NEW_ORACLE_PUBKEY);
   });
 
-  // ---------------------------------------------------------------------------
-  // 7. Malformed input
-  // ---------------------------------------------------------------------------
-
-  it('rejects a malformed supporterInput with 400', async () => {
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ supporterInput: { txid: 'not-a-txid', vout: 0, satoshis: '1', lockingBytecode: SUPPORTER_LOCK } })
-      .expect(400);
-  });
-
-  it('rejects a malformed fundingInput (bad lockingBytecode) with 400', async () => {
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/reactivate/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({
-        fundingInputs: [{ txid: SUPPORTER_TXID, vout: 0, satoshis: '1000000', lockingBytecode: 'not-hex' }],
-      })
-      .expect(400);
-  });
-
-  it('rejects a malformed vout/satoshis with 400', async () => {
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ supporterInput: { txid: SUPPORTER_TXID, vout: -1, satoshis: '1000000', lockingBytecode: SUPPORTER_LOCK } })
-      .expect(400);
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ supporterInput: { txid: SUPPORTER_TXID, vout: 0, satoshis: 'not-sats', lockingBytecode: SUPPORTER_LOCK } })
-      .expect(400);
-  });
-
   it('rejects a bad newOraclePubkey with 400', async () => {
     await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/migrate/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ newOraclePubkey: 'not-a-pubkey', mode: 'mutual' })
-      .expect(400);
     await request(app.getHttpServer())
       .post(`/subscriptions/${STATE_CAT}/oracle-migrate`)
       .set('Authorization', `Bearer ${supporterToken}`)

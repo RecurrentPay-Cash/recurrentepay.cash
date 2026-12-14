@@ -144,7 +144,8 @@ describe('PullExecutorService', () => {
     const outputs = decoded.outputs;
     expect(outputs.length).toBeGreaterThanOrEqual(4);
 
-    // 0 supportee: P2PKH(supporteePkh), fundsCategory, gross − fee.
+    // 0 supportee: P2PKH(supporteePkh), fundsCategory, gross − fee. The shared
+    // builder emits raw locking bytecodes (the bytecode IS the P2PKH script).
     expect(binToHex(outputs[0]!.lockingBytecode)).toBe('76a914' + binToHex(state.supporteePkh) + '88ac');
     expect(binToHex(outputs[0]!.token!.category)).toBe(FUNDS_CAT);
     expect(outputs[0]!.token!.amount).toBe(gross - fee);
@@ -363,9 +364,20 @@ describe('PullExecutorService', () => {
       nextPaymentAt: T + DAY,
     });
 
+    // The txserver builds and broadcasts the pull itself (the app is offline).
+    const sent: string[] = [];
+    const originalSend = provider.sendRawTransaction.bind(provider);
+    provider.sendRawTransaction = async (hex: string) => {
+      sent.push(hex);
+      return originalSend(hex);
+    };
     const first = await executor.executePull(row, { now });
     expect(first.broadcast).toBe(true);
     expect(first.txid).toMatch(/^[0-9a-f]{64}$/);
+    // The txserver built + broadcast exactly one tx, and it is VM-accepted by the
+    // covenant (the mock provider runs the real bytecode on send).
+    expect(sent).toHaveLength(1);
+    await expect(provider.sendRawTransaction(sent[0]!)).resolves.toMatch(/^[0-9a-f]{64}$/);
 
     // A second execute for the SAME boundary must not broadcast again.
     const second = await executor.executePull(row, { now });
@@ -410,14 +422,22 @@ describe('PullExecutorService', () => {
       nextPaymentAt: T + DAY,
     });
 
-    // Boundary T1: first pull broadcasts.
+    // Boundary T1: first pull broadcasts (the txserver builds + broadcasts it).
+    const sent: string[] = [];
+    const originalSend = provider.sendRawTransaction.bind(provider);
+    provider.sendRawTransaction = async (hex: string) => {
+      sent.push(hex);
+      return originalSend(hex);
+    };
     const first = await executor.executePull(row, { now: T + DAY });
     expect(first.broadcast).toBe(true);
+    expect(sent).toHaveLength(1);
 
     // Boundary T2 (> T1): the guard is `latest.broadcastAt >= options.now`, so a
     // later `now` is NOT covered by the T1 row — the pull re-broadcasts.
     const second = await executor.executePull(row, { now: T + 2 * DAY });
     expect(second.broadcast).toBe(true);
+    expect(sent).toHaveLength(2);
     expect(second.txid).not.toBe(first.txid);
 
     const pulls = await dataSource.getRepository(Pull).find();
@@ -430,6 +450,12 @@ describe('PullExecutorService', () => {
     const now = T + DAY;
     const row = makeRow();
 
+    const sent: string[] = [];
+    const originalSend = provider.sendRawTransaction.bind(provider);
+    provider.sendRawTransaction = async (hex: string) => {
+      sent.push(hex);
+      return originalSend(hex);
+    };
     const results = await Promise.all([
       executor.executePull(row, { now }),
       executor.executePull(row, { now }),
@@ -438,6 +464,7 @@ describe('PullExecutorService', () => {
 
     const broadcasts = results.filter((r) => r.broadcast);
     expect(broadcasts).toHaveLength(1);
+    expect(sent).toHaveLength(1);
     expect(await dataSource.getRepository(Pull).count()).toBe(1);
   });
 });

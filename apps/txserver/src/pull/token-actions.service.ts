@@ -5,12 +5,13 @@
  *
  * These three actions need **no oracle message and no party key**: the covenant
  * authorizes them by the party's **presence** (`isPresent`, a P2PKH locking-bytecode
- * check). The server therefore uses the same no-key `prepare → client-sign →
- * broadcast` model as `OracleActionsService`: `prepare` builds the tx against the
- * covenant's **current** outpoints with correctly-sized P2PKH **placeholders** for
- * the presence/funding inputs and returns `{ unsignedHex, signableInputs }` — it
- * **never broadcasts**. `broadcast` accepts the client-signed hex, verifies it
- * spends the covenant's current state (and co-created escrow) outpoint, then relays.
+ * check), so the server holds no party key. Since `add-app-side-tx` the **app**
+ * builds these (`shared`: `planWithdraw`/`planReactivate`/`planFund` +
+ * `buildAction`) and broadcasts them over Electrum WebSocket; the methods below
+ * are the server's **broadcast relay** — they accept the client-signed hex,
+ * verify it spends the covenant's current state (and co-created escrow)
+ * outpoint, then broadcast. There is no `prepare` route anymore: the build
+ * helpers remain only for the txserver's own tooling/tests.
  *
  * ---------------------------------------------------------------------------
  * withdraw — supporter only

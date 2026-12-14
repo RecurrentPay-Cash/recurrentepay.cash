@@ -57,7 +57,13 @@ import type {
 } from './pull-executor.service.js';
 
 /** An oracle pull's built tx (same shape; `nextState` is an oracle commitment). */
-export type BuiltOraclePull = Omit<BuiltPull, 'nextState'> & { nextState: OracleNs.OracleState };
+/** The oracle pull result: the token pull's shape with the oracle state + balance. */
+export type BuiltOraclePull = Omit<BuiltPull, 'nextState' | 'escrow' | 'lastPeriodTime'> & {
+  nextState: OracleNs.OracleState;
+  /** The covenant balance (sats) left after the settlement. */
+  escrow: bigint;
+  lastPeriodTime: number;
+};
 
 /** Thrown when a fresh oracle message is unavailable — the caller skips + retries. */
 export class OraclePullDeferredError extends Error {
@@ -184,6 +190,8 @@ export class OraclePullExecutorService {
       gross: settlement.gross,
       fee: settlement.fee,
       nextState,
+      escrow: balance - settlement.gross,
+      lastPeriodTime: nextState.lastPeriodTime,
     };
   }
 

@@ -2,31 +2,42 @@
  * Token-action HTTP route tests (spec § Withdraw, § Reactivate, § Stray-value
  * sweep — `fund` absorbs same-cat strays; § API for web app).
  *
- * Drives the `withdraw-token` / `reactivate-token` / `fund-token` routes over
- * supertest against a Nest app wiring the **real** `SubscriptionsController` with
- * a **real** `TokenActionsService` over a `MockNetworkProvider` seeded exactly
- * like the service-level VM tests. Proves the no-key path end to end: prepare
- * returns unsigned hex, the client signs, broadcast relays.
+ * Since `add-app-side-tx` the app builds these actions itself over Electrum
+ * WebSocket; the txserver keeps only the **relay** routes (a client-signed tx is
+ * verified then broadcast — never re-signed).
+ *
+ * Drives the `withdraw-token` / `reactivate-token` / `fund-token` broadcast
+ * routes over supertest against a Nest app wiring the **real**
+ * `SubscriptionsController` with a **real** `TokenActionsService` over a
+ * `MockNetworkProvider`. The client build uses the shared builder
+ * (`readCovenant` → `plan*` → `buildAction`), exactly like the web app.
  *
  * Coverage:
  *   1. Auth: unauthenticated → 401; a non-supporter → 404 (IDOR-safe).
- *   2. Prepare does not broadcast; the unsigned hex is not VM-valid.
- *   3. Broadcast relays a client-signed tx; a tampered/unsigned hex is rejected.
- *   4. Whitelist: an extra `privateKey` in the body is dropped, never echoed.
- *   5. fund is party-scoped (a supporter may top up).
+ *   2. Broadcast relays a client-signed tx; an unsigned placeholder is rejected.
+ *   3. fund is party-scoped and relays a client-signed top-up.
  */
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import request from 'supertest';
-import { binToHex, decodeTransaction, hexToBin, secp256k1, sha256 } from '@bitauth/libauth';
+import { binToHex, hexToBin, secp256k1, sha256 } from '@bitauth/libauth';
 import { MockNetworkProvider, SignatureTemplate, utils } from 'cashscript';
 import artifact from 'contracts/artifacts/token-subscription.artifact.js';
 import {
+  buildAction,
+  covenantLock,
   covenantLockingBytecode,
   encodeCommitment,
+  planFund,
+  planReactivate,
+  planWithdraw,
+  readCovenant,
   reverseCategory,
+  toInternalCategory,
+  type SpendInput,
   type SubscriptionState,
+  type UtxoLike,
 } from 'shared';
 import { Subscription } from '../src/db/subscription.entity.js';
 import { AutoCancelPolicy } from '../src/db/auto-cancel-policy.entity.js';
@@ -209,6 +220,72 @@ describe('Token actions API', () => {
     };
   }
 
+  /**
+   * The covenant UTXOs the client reads (state NFT + co-created escrow), mapped
+   * from the provider shape (`token: { category, amount, nft? }`) to `UtxoLike`.
+   */
+  async function covenantUtxos(): Promise<UtxoLike[]> {
+    return (await provider.getUtxosForLockingBytecode(COVENANT_LOCK)).map((utxo) => ({
+      txid: utxo.txid,
+      vout: utxo.vout,
+      satoshis: utxo.satoshis,
+      lockingBytecode: COVENANT_LOCK,
+      ...(utxo.token === undefined
+        ? {}
+        : {
+            token: {
+              category: utxo.token.category,
+              amount: utxo.token.amount,
+              ...(utxo.token.nft === undefined
+                ? {}
+                : {
+                    nft: {
+                      capability: utxo.token.nft.capability,
+                      commitment: utxo.token.nft.commitment,
+                    },
+                  }),
+            },
+          }),
+    }));
+  }
+
+  /**
+   * Build a token action **client-side** (the app path): read the covenant over
+   * Electrum, plan with the shared builder, build the unsigned tx (`buildAction`,
+   * 1 sat/byte). Returns the unsigned hex + the wallet inputs to sign.
+   */
+  async function clientBuild(
+    action: 'withdraw' | 'reactivate' | 'fund',
+    options: { tokenInputs?: SpendInput[]; presence?: SpendInput } = {},
+  ) {
+    const view = readCovenant(await covenantUtxos(), STATE_CAT);
+    const now = Math.floor(Date.now() / 1000);
+    const tokenInputs = options.tokenInputs ?? [];
+    const plan =
+      action === 'withdraw'
+        ? planWithdraw(view, now, tokenInputs)
+        : action === 'reactivate'
+          ? planReactivate(view, now, tokenInputs)
+          : planFund(view, now, tokenInputs);
+    const inputs = [...tokenInputs, ...(options.presence === undefined ? [] : [options.presence])];
+    // The fee/change input: a plain BCH wallet UTXO (the supporter's), never a
+    // token input — a token UTXO would not round-trip through the change output.
+    const feeInput: SpendInput = {
+      txid: SUPPORTER_TXID,
+      vout: 0,
+      satoshis: 1_000_000n,
+      lockingBytecode: SUPPORTER_LOCK,
+    };
+    const built = buildAction({
+      plan,
+      stateCategory: STATE_CAT,
+      provider,
+      inputs,
+      change: feeInput,
+    });
+    return built;
+  }
+
   beforeAll(async () => {
     dataSource = new DataSource({
       type: 'better-sqlite3',
@@ -336,91 +413,43 @@ describe('Token actions API', () => {
     delete (provider as { sendRawTransaction?: unknown }).sendRawTransaction;
   });
 
-  it('rejects an unauthenticated withdraw-token prepare with 401', async () => {
+  it('rejects an unauthenticated withdraw-token broadcast with 401', async () => {
     await seedRow();
     await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw-token/prepare`)
-      .send({ supporterInput: supporterInput() })
+      .post(`/subscriptions/${STATE_CAT}/withdraw-token/broadcast`)
+      .send({ signedHex: '00' })
       .expect(401);
   });
 
-  it('returns 404 (not 403) for a non-supporter on withdraw-token prepare', async () => {
+  it('returns 404 (not 403) for a non-supporter on withdraw-token broadcast', async () => {
     await seedRow();
     await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw-token/prepare`)
+      .post(`/subscriptions/${STATE_CAT}/withdraw-token/broadcast`)
       .set('Authorization', `Bearer ${supporteeToken}`)
-      .send({ supporterInput: supporterInput() })
+      .send({ signedHex: '00' })
       .expect(404);
     await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw-token/prepare`)
+      .post(`/subscriptions/${STATE_CAT}/withdraw-token/broadcast`)
       .set('Authorization', `Bearer ${strangerToken}`)
-      .send({ supporterInput: supporterInput() })
+      .send({ signedHex: '00' })
       .expect(404);
   });
 
-  it('withdraw-token prepare returns unsigned hex + signableInputs and broadcasts nothing', async () => {
-    // The controller uses the real wall clock, so the commitment's anchor is
-    // "now" — the settle is a no-op (gross = 0) and the escrow only need cover
-    // the seed. The layout is exercised in detail in `token-actions.test.ts`.
+  it('withdraw-token broadcast relays a client-signed tx and rejects an unsigned placeholder', async () => {
     seedChain(makeState({ lastPeriodTime: Math.floor(Date.now() / 1000) }), 101n);
     await seedRow();
 
-    const res = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw-token/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ supporterInput: supporterInput() })
-      .expect(201);
-
-    expect(res.body.unsignedHex).toMatch(/^[0-9a-f]+$/);
-    expect(res.body.signableInputs).toHaveLength(1);
-    expect(res.body.signableInputs[0]).toMatchObject({
+    // The app builds the withdraw: covenant state + escrow, then the supporter's
+    // BCH presence input (also the fee/change input).
+    const presence: SpendInput = {
+      txid: SUPPORTER_TXID,
+      vout: 0,
+      satoshis: 1_000_000n,
       lockingBytecode: SUPPORTER_LOCK,
-      satoshis: '1000000',
-      address: 'bchtest:qr78y59zz80dm3cwuk388r097pupwdguaugjl6473v',
-    });
-    expect(broadcastCount).toBe(0);
+    };
+    const built = await clientBuild('withdraw', { presence });
 
-    // `sourceOutputs` is positional: state NFT, escrow, then the supporter presence.
-    const decoded = decodeTransaction(hexToBin(res.body.unsignedHex));
-    if (typeof decoded === 'string') throw new Error(decoded);
-    expect(res.body.sourceOutputs).toHaveLength(decoded.inputs.length);
-    expect(res.body.sourceOutputs[0]).toMatchObject({
-      outpointTransactionHash: CO_TXID,
-      outpointIndex: 1,
-      unlockingBytecode: '',
-      valueSatoshis: COVENANT_SATS.toString(),
-    });
-    expect(res.body.sourceOutputs[0].token.category).toBe(STATE_CAT);
-    expect(res.body.sourceOutputs[0].token.nft.capability).toBe('mutable');
-    expect(res.body.sourceOutputs[1]).toMatchObject({
-      outpointTransactionHash: CO_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: COVENANT_SATS.toString(),
-    });
-    expect(res.body.sourceOutputs[1].token.category).toBe(FUNDS_CAT);
-    expect(res.body.sourceOutputs[2]).toMatchObject({
-      outpointTransactionHash: SUPPORTER_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: '1000000',
-    });
-
-    // The unsigned template is not VM-valid (empty signature on the P2PKH input).
-    await expect(provider.sendRawTransaction(res.body.unsignedHex)).rejects.toThrow();
-  });
-
-  it('withdraw-token broadcast relays a client-signed tx and rejects a tampered one', async () => {
-    seedChain(makeState({ lastPeriodTime: Math.floor(Date.now() / 1000) }), 101n);
-    await seedRow();
-
-    const prepared = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw-token/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ supporterInput: supporterInput() })
-      .expect(201);
-
-    const signed = signPrepared(prepared.body.unsignedHex, prepared.body.signableInputs, {
+    const signed = signPrepared(built.unsignedHex, built.signableInputs, {
       [SUPPORTER_LOCK]: SUPPORTER_KEY,
     });
 
@@ -438,46 +467,26 @@ describe('Token actions API', () => {
     await request(app.getHttpServer())
       .post(`/subscriptions/${STATE_CAT}/withdraw-token/broadcast`)
       .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ signedHex: prepared.body.unsignedHex })
+      .send({ signedHex: built.unsignedHex })
       .expect(500);
     expect(broadcastCount).toBe(1);
   });
 
-  it('drops an extra privateKey field from the prepare body (never echoed)', async () => {
-    seedChain(makeState({ lastPeriodTime: Math.floor(Date.now() / 1000) }), 101n);
-    await seedRow();
-
-    const res = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/withdraw-token/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ supporterInput: { ...supporterInput(), privateKey: '11'.repeat(32) } })
-      .expect(201);
-
-    expect(JSON.stringify(res.body)).not.toContain('privateKey');
-    expect(res.body.signableInputs[0]).not.toHaveProperty('privateKey');
-  });
-
-  it('reactivate-token prepare requires at least one fundingInput (400)', async () => {
-    seedChain(makeState(), 2n);
-    await seedRow();
-    await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/reactivate-token/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ fundingInputs: [] })
-      .expect(400);
-  });
-
-  it('reactivate-token broadcast relays the signed tx', async () => {
+  it('reactivate-token broadcast relays a client-signed tx', async () => {
     seedChain(makeState(), 2n);
     await seedRow();
 
-    const prepared = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/reactivate-token/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ fundingInputs: [funderInput()] })
-      .expect(201);
+    // The fresh funding is a funds-category token UTXO the wallet holds.
+    const funding: SpendInput = {
+      txid: FUND_TXID,
+      vout: 0,
+      satoshis: COVENANT_SATS,
+      lockingBytecode: SUPPORTER_LOCK,
+      token: { category: FUNDS_CAT, amount: 50n },
+    };
+    const built = await clientBuild('reactivate', { tokenInputs: [funding] });
 
-    const signed = signPrepared(prepared.body.unsignedHex, prepared.body.signableInputs, {
+    const signed = signPrepared(built.unsignedHex, built.signableInputs, {
       [SUPPORTER_LOCK]: SUPPORTER_KEY,
     });
     const broadcast = await request(app.getHttpServer())
@@ -494,35 +503,22 @@ describe('Token actions API', () => {
 
     // A stranger (not a party) is refused (404).
     await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/fund-token/prepare`)
+      .post(`/subscriptions/${STATE_CAT}/fund-token/broadcast`)
       .set('Authorization', `Bearer ${strangerToken}`)
-      .send({ funderInput: funderInput() })
+      .send({ signedHex: '00' })
       .expect(404);
 
-    const prepared = await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/fund-token/prepare`)
-      .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ funderInput: funderInput() })
-      .expect(201);
-    expect(prepared.body.total).toBe('151');
+    // The app builds the top-up: the funder's funds-category UTXO (+ fee input).
+    const funding: SpendInput = {
+      txid: FUND_TXID,
+      vout: 0,
+      satoshis: COVENANT_SATS,
+      lockingBytecode: SUPPORTER_LOCK,
+      token: { category: FUNDS_CAT, amount: 50n },
+    };
+    const built = await clientBuild('fund', { tokenInputs: [funding] });
 
-    // `sourceOutputs` is positional: state NFT, escrow, funder input, service input.
-    const decoded = decodeTransaction(hexToBin(prepared.body.unsignedHex));
-    if (typeof decoded === 'string') throw new Error(decoded);
-    expect(prepared.body.sourceOutputs).toHaveLength(decoded.inputs.length);
-    expect(prepared.body.sourceOutputs[2]).toMatchObject({
-      outpointTransactionHash: FUND_TXID,
-      outpointIndex: 0,
-      unlockingBytecode: '',
-      valueSatoshis: COVENANT_SATS.toString(),
-    });
-    expect(prepared.body.sourceOutputs[2].token.category).toBe(FUNDS_CAT);
-    expect(prepared.body.sourceOutputs[2].token.amount).toBe('50');
-    expect(prepared.body.signableInputs[0].address).toBe(
-      'bchtest:qr78y59zz80dm3cwuk388r097pupwdguaugjl6473v',
-    );
-
-    const signed = signPrepared(prepared.body.unsignedHex, prepared.body.signableInputs, {
+    const signed = signPrepared(built.unsignedHex, built.signableInputs, {
       [SUPPORTER_LOCK]: SUPPORTER_KEY,
     });
     const broadcast = await request(app.getHttpServer())
@@ -533,12 +529,12 @@ describe('Token actions API', () => {
     expect(broadcast.body.txid).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it('rejects a malformed token input with 400', async () => {
+  it('rejects a broadcast with a missing signedHex with 400', async () => {
     await seedRow();
     await request(app.getHttpServer())
-      .post(`/subscriptions/${STATE_CAT}/fund-token/prepare`)
+      .post(`/subscriptions/${STATE_CAT}/fund-token/broadcast`)
       .set('Authorization', `Bearer ${supporterToken}`)
-      .send({ funderInput: { ...funderInput(), category: 'not-hex' } })
+      .send({})
       .expect(400);
   });
 });
