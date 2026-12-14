@@ -1,21 +1,21 @@
 /**
- * Wallet-signed action plumbing.
+ * Wallet-signed action plumbing (add-app-side-tx task 3.2).
  *
- * Every state-mutating covenant action follows the same shape:
+ * Every state-mutating covenant action now follows one shape, entirely in the app:
  *
- *   prepare (txserver builds the unsigned tx with P2PKH placeholders)
- *     → wallet signs it (WizardConnect `signTransaction`)
- *     → broadcast (txserver relays the signed tx)
+ *   read the covenant from Electrum-over-WSS → plan + build the unsigned tx with
+ *   the **shared builder** (`shared` package) → the wallet signs via WizardConnect
+ *   (`inputPaths` from `sourceOutputs`/`signableInputs`) → broadcast directly over
+ *   the same Electrum WebSocket.
  *
- * The helpers here select the caller's UTXOs for the prepare call and turn the
- * server's `signableInputs` into WizardConnect `inputPaths`. Pure and unit-tested.
+ * There is no `prepare/*` round-trip and no server-side signer. The helpers here
+ * select the caller's UTXOs, derive WizardConnect `inputPaths`, and adapt the
+ * shared builder's inputs. Pure and unit-tested.
  */
-import type {
-  PreparedTransaction,
-  SignableInput,
-  WalletUtxo,
-} from "@/lib/txserver";
+import type { SpendInput, SignableInput, UnsignedActionTx } from "shared";
+import type { WalletUtxo } from "@/lib/txserver";
 import type { DerivedAddress } from "@/components/wallet-provider";
+import type { ElectrumUtxo } from "@/lib/electrum";
 import { pkhFromAddress } from "@/lib/wallet/derive";
 
 /** A wallet UTXO paired with the HD receive index it belongs to. */
@@ -26,8 +26,7 @@ export interface WalletInput {
 
 /**
  * The pkh inside a P2PKH locking bytecode (`76a914<pkh>88ac`), or null.
- * Used when the API's `address` string uses a different network prefix
- * (the txserver currently encodes `bchtest:` even for mainnet).
+ * Used when an address string uses a different network prefix than the app.
  */
 export function pkhFromP2pkhLock(lockingBytecode: string): string | null {
   const normalized = lockingBytecode.toLowerCase();
@@ -80,52 +79,94 @@ export function selectTokenInput(
   );
 }
 
-/**
- * Assert the prepare response is usable by WizardConnect. The current txserver
- * returns `unsignedHex`/`signableInputs` but not `sourceOutputs`; the wallet
- * cannot sign without them (handoff §5).
- */
-export function assertPrepared(
-  prepared: PreparedTransaction,
-): asserts prepared is PreparedTransaction {
-  if (typeof prepared.unsignedHex !== "string" || prepared.unsignedHex === "") {
-    throw new Error("The txserver returned no unsigned transaction to sign.");
+/** Select every token input of the given category (for a multi-UTXO amount). */
+export function selectTokenInputs(
+  inputs: WalletInput[],
+  category: string,
+  minAmount: bigint = 0n,
+): WalletInput[] {
+  const wanted = category.toLowerCase();
+  const picked: WalletInput[] = [];
+  let total = 0n;
+  for (const input of inputs) {
+    if (input.utxo.token === undefined || input.utxo.token === null) continue;
+    if (input.utxo.token.category.toLowerCase() !== wanted) continue;
+    picked.push(input);
+    total += BigInt(input.utxo.token.amount);
+    if (total >= minAmount) break;
   }
-  if (
-    !Array.isArray(prepared.sourceOutputs) ||
-    prepared.sourceOutputs.length === 0
-  ) {
-    throw new Error(
-      "This txserver build does not return sourceOutputs for wallet signing (handoff §5).",
-    );
-  }
-  if (!Array.isArray(prepared.signableInputs)) {
-    throw new Error(
-      "This txserver build does not return signableInputs (handoff §5).",
-    );
-  }
+  return total >= minAmount ? picked : [];
+}
+
+/** The shared builder's input shape for a wallet UTXO. */
+export function toSpendInput(utxo: WalletUtxo): SpendInput {
+  return {
+    txid: utxo.txid,
+    vout: utxo.vout,
+    satoshis: BigInt(utxo.satoshis),
+    lockingBytecode: utxo.lockingBytecode,
+    ...(utxo.token === undefined || utxo.token === null
+      ? {}
+      : { token: { category: utxo.token.category, amount: BigInt(utxo.token.amount) } }),
+  };
+}
+
+/** The chain (`ElectrumUtxo`) → a covenant UTXO (`UtxoLike`) for the shared builder. */
+export function toCovenantUtxo(
+  utxo: ElectrumUtxo,
+  lockingBytecode: string,
+): {
+  txid: string;
+  vout: number;
+  satoshis: bigint;
+  lockingBytecode: string;
+  token?: {
+    category: string;
+    amount: bigint;
+    nft?: { capability: "none" | "mutable" | "minting"; commitment: string };
+  };
+} {
+  return {
+    txid: utxo.txid,
+    vout: utxo.vout,
+    satoshis: utxo.satoshis,
+    lockingBytecode,
+    ...(utxo.category === undefined
+      ? {}
+      : {
+          token: {
+            category: utxo.category,
+            amount: utxo.amount ?? 0n,
+            ...(utxo.nft === undefined ? {} : { nft: utxo.nft }),
+          },
+        }),
+  };
 }
 
 /**
- * Build WizardConnect `inputPaths` from the server's signable inputs.
+ * Build WizardConnect `inputPaths` for a signed action.
  *
- * The txserver returns each signable input's `address` (it does not know the
- * wallet's HD index). The web maps that address's pkh back to the derived
- * receive index. Addresses are compared by pkh, so a network-prefix mismatch
- * (`bchtest:` from the server vs `bitcoincash:` in production) does not matter.
+ * The shared builder returns each signable input's **index** and P2PKH
+ * `lockingBytecode` (never the wallet's HD index). The app maps that input's pkh
+ * back to the derived receive index; an unmatched input falls back to 0 (the
+ * primary receive address).
  */
 export function inputPathsFor(
-  prepared: PreparedTransaction,
+  built: Pick<UnsignedActionTx, "signableInputs">,
   addresses: DerivedAddress[] = [],
 ): Array<[number, "receive", number]> {
-  return prepared.signableInputs.map((input: SignableInput) => {
-    const pkh = input.address ? pkhFromAddress(input.address) : null;
-    const match =
-      pkh === null ? undefined : addresses.find((address) => address.pkh === pkh);
-    return [
-      input.inputIndex,
-      "receive",
-      match?.index ?? input.addressIndex ?? 0,
-    ];
+  const indexByPkh = new Map(addresses.map((address) => [address.pkh.toLowerCase(), address.index]));
+  return built.signableInputs.map((input: SignableInput) => {
+    const pkh = pkhFromP2pkhLock(input.lockingBytecode);
+    const addressIndex = pkh === null ? undefined : indexByPkh.get(pkh);
+    return [input.index, "receive", addressIndex ?? 0];
   });
+}
+
+/** Assert the wallet's signed result is a decodable transaction hex. */
+export function assertSigned(signedHex: string): string {
+  if (typeof signedHex !== "string" || !/^[0-9a-f]+$/i.test(signedHex) || signedHex.length < 20) {
+    throw new Error("The wallet did not return a signed transaction.");
+  }
+  return signedHex;
 }

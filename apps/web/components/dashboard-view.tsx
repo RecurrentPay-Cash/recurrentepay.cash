@@ -7,8 +7,8 @@
  *
  * The dashboard does not create subscriptions — that lives in the channel /
  * plan wizard. Actions that need a wallet signature (fund/withdraw/reactivate)
- * open the subscription detail, where the full prepare → sign → broadcast flow
- * runs.
+ * open the subscription detail, where the app builds → signs → broadcasts the tx
+ * itself (no server `prepare` round-trip).
  */
 import Link from "next/link";
 import { Repeat, Users, Wallet } from "lucide-react";

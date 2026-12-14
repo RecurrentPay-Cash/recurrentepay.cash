@@ -13,6 +13,9 @@
  * WizardConnect signs transactions only — there is no generic message signing —
  * which is why the proof is a transaction (see
  * `txserver-requirements-dapp-handoff.md` §2).
+ *
+ * Chain reads (the wallet's UTXOs) and broadcasts go straight to **our own**
+ * Electrum server over WebSocket (`@/lib/electrum`), not through the txserver.
  */
 import {
   createContext,
@@ -26,7 +29,12 @@ import {
 import { useWizardConnect, type UseWizardConnectResult } from "@wizardconnect/react";
 import { webConfig } from "@/lib/config";
 import { txserver, type Session, type WalletUtxo } from "@/lib/txserver";
-import { addressFromPubkey, pkhFromPubkey } from "@/lib/wallet/derive";
+import {
+  addressFromPubkey,
+  p2pkhLockingBytecode,
+  pkhFromPubkey,
+} from "@/lib/wallet/derive";
+import { electrumChain } from "@/lib/electrum";
 
 /** How many receive-path indices to derive (matches a typical gap limit). */
 export const RECEIVE_LOOKAHEAD = 5;
@@ -35,6 +43,8 @@ export const RECEIVE_LOOKAHEAD = 5;
 export interface DerivedAddress {
   index: number;
   address: string;
+  /** The address's P2PKH locking bytecode hex (`76a914<pkh>88ac`) — the Electrum query key. */
+  lockingBytecode: string;
   pkh: string;
   pubkey: Uint8Array;
 }
@@ -59,14 +69,22 @@ export interface WalletContextValue {
   authError: string | null;
   /** Run the signed-challenge auth. Safe to call repeatedly. */
   authenticate: () => Promise<Session | null>;
-  /** Sign a prepared transaction and return the signed hex (does not broadcast). */
+  /**
+   * Sign a transaction the app built and return the signed hex (the app
+   * broadcasts it over Electrum WebSocket; the wallet does not broadcast).
+   */
   signTransaction: (request: {
     unsignedHex: string;
     sourceOutputs: unknown[];
     inputPaths: Array<[number, string, number]>;
     broadcast?: boolean;
+    userPrompt?: string;
   }) => Promise<string>;
-  /** Fetch the connected wallet's UTXOs (authenticated). */
+  /**
+   * Fetch the connected wallet's UTXOs, read directly over Electrum WebSocket
+   * from **our own** server (no txserver round-trip). Returns every derived
+   * receive address's UTXOs in the txserver's `WalletUtxo` shape.
+   */
   walletUtxos: (query?: { pkh?: string; address?: string }) => Promise<WalletUtxo[]>;
 }
 
@@ -86,9 +104,11 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     for (let index = 0; index < RECEIVE_LOOKAHEAD; index += 1) {
       const pubkey = manager.getPubkey(0, BigInt(index));
       if (pubkey === undefined) continue;
+      const address = addressFromPubkey(pubkey, webConfig.network);
       out.push({
         index,
-        address: addressFromPubkey(pubkey, webConfig.network),
+        address,
+        lockingBytecode: p2pkhLockingBytecode(pubkey),
         pkh: pkhFromPubkey(pubkey),
         pubkey,
       });
@@ -175,6 +195,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       sourceOutputs: unknown[];
       inputPaths: Array<[number, string, number]>;
       broadcast?: boolean;
+      userPrompt?: string;
     }): Promise<string> => {
       if (manager === null) throw new Error("No wallet connected.");
       const response = await manager.signTransaction({
@@ -182,6 +203,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
           transaction: request.unsignedHex,
           sourceOutputs: request.sourceOutputs as never[],
           broadcast: request.broadcast ?? false,
+          ...(request.userPrompt === undefined ? {} : { userPrompt: request.userPrompt }),
         },
         inputPaths: request.inputPaths,
       });
@@ -201,13 +223,47 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     await wc.disconnect();
   }, [wc]);
 
+  /**
+   * Read the wallet's UTXOs straight from our Electrum server over WebSocket
+   * (add-app-side-tx § D2). Every derived receive address is queried; the
+   * results are returned in the txserver's `WalletUtxo` shape so the existing
+   * input-selection helpers work unchanged.
+   */
   const walletUtxos = useCallback(
-    (query: { pkh?: string; address?: string } = {}) =>
-      txserver.walletUtxos({
-        pkh: query.pkh ?? primary?.pkh,
-        address: query.address,
-      }),
-    [primary],
+    async (query: { pkh?: string; address?: string } = {}): Promise<WalletUtxo[]> => {
+      const targets =
+        query.address !== undefined
+          ? addresses.filter((address) => address.address === query.address)
+          : addresses.filter(
+              (address) => query.pkh === undefined || address.pkh === query.pkh,
+            );
+      const chain = electrumChain();
+      const perAddress = await Promise.all(
+        targets.map(async (derived) => ({
+          derived,
+          utxos: await chain.listUnspent(derived.lockingBytecode),
+        })),
+      );
+      return perAddress.flatMap(({ derived, utxos }) =>
+        utxos.map((utxo) => ({
+          txid: utxo.txid,
+          vout: utxo.vout,
+          satoshis: utxo.satoshis.toString(),
+          lockingBytecode: derived.lockingBytecode,
+          address: derived.address,
+          ...(utxo.category === undefined
+            ? {}
+            : {
+                token: {
+                  category: utxo.category,
+                  amount: (utxo.amount ?? 0n).toString(),
+                  ...(utxo.nft === undefined ? {} : { nft: utxo.nft }),
+                },
+              }),
+        })),
+      );
+    },
+    [addresses],
   );
 
   const value: WalletContextValue = {

@@ -1,16 +1,15 @@
-"use client";
-
 /**
- * Subscription creation flow (task 7.6 wiring).
+ * Subscription creation flow (add-app-side-tx task 3.1).
  *
- * Orchestrates the two-transaction creation against the shared builder:
+ * Orchestrates the two-transaction creation entirely in the app:
  *
- *   build carrier P → wallet signs + broadcasts P → derive stateCategory →
- *   build creation C (state NFT + co-created escrow) → wallet signs + broadcasts
- *   C → register the sub with the txserver → link the plan (optional).
+ *   build carrier P (shared builder) → sign + broadcast P over Electrum WSS →
+ *   derive stateCategory → build creation C (shared builder) → sign + broadcast
+ *   C over Electrum WSS → register the sub with the txserver → link the plan.
  *
- * The UTXO source (`GET /wallet/utxos`) and the wallet signer are injected so the
- * flow is unit-testable without a wallet or a server.
+ * There is no `prepare/*` call: the app builds what it signs
+ * (`packages/shared` → `buildCarrier`/`buildCreation`). The dependencies are
+ * injected so the flow is unit-testable without a wallet or a socket.
  */
 import {
   binToHex,
@@ -25,7 +24,7 @@ import {
   COVENANT_SATS,
   type CreationUtxo,
 } from "shared";
-import type { PreparedTransaction, WalletUtxo } from "@/lib/txserver";
+import type { WalletUtxo } from "@/lib/txserver";
 import type { DerivedAddress } from "@/components/wallet-provider";
 import { walletInputs, selectBchInput, selectTokenInput } from "@/lib/actions";
 import { p2pkhLockFromPkh } from "@/lib/wallet/derive";
@@ -42,17 +41,20 @@ export interface CreationPlanTerms {
 }
 
 export interface CreationFlowDeps {
+  /** Fetch the wallet's UTXOs from our Electrum-over-WSS server. */
   walletUtxos: () => Promise<WalletUtxo[]>;
   addresses: DerivedAddress[];
   network: "mainnet" | "testnet" | "regtest";
-  /** Sign (and, when asked, broadcast) a transaction. Returns the signed hex. */
-  sign: (request: {
+  /**
+   * Sign and **broadcast** a transaction over the Electrum WebSocket, returning
+   * the txid. The wallet signs; the app broadcasts (never a server relay).
+   */
+  signAndBroadcast: (request: {
     unsignedHex: string;
     sourceOutputs: unknown[];
     inputPaths: Array<[number, "receive", number]>;
-    broadcast: boolean;
     userPrompt?: string;
-  }) => Promise<string>;
+  }) => Promise<{ signedHex: string; txid: string }>;
   discover: (body: {
     txid: string;
     stateCategory: string;
@@ -92,8 +94,9 @@ function toCreationUtxo(utxo: WalletUtxo): CreationUtxo {
 }
 
 /**
- * Run the creation flow. Throws a user-readable error when the wallet lacks a
- * required input; the wizard shows it.
+ * Run the creation flow. The app builds both transactions with the shared builder
+ * and broadcasts them itself over the Electrum WebSocket. Throws a readable error
+ * when the wallet lacks a required input; the wizard shows it.
  */
 export async function createSubscriptionFlow(
   deps: CreationFlowDeps,
@@ -111,30 +114,25 @@ export async function createSubscriptionFlow(
     throw new Error("Your wallet holds no BCH to build the creation transactions.");
   }
 
-  // 1. Carrier P.
+  // 1. Carrier P — built by the app, signed by the wallet, broadcast by the app.
   const carrier = buildCarrier({
     inputs: [toCreationUtxo(bch.utxo)],
     carrierLockingBytecode: supporterLock,
     changeLockingBytecode: supporterLock,
     carrierSatoshis: COVENANT_SATS,
   });
-  const signedCarrier = await deps.sign({
+  const carrierResult = await deps.signAndBroadcast({
     unsignedHex: binToHex(encodeTransaction(carrier.transaction)),
     sourceOutputs: carrier.sourceOutputs,
     inputPaths: [[0, "receive", bch.addressIndex]],
-    broadcast: true,
     userPrompt: "Create subscription (1 of 2)",
   });
-  const stateCategory = stateCategoryFromCarrier(signedCarrier);
+  const stateCategory = stateCategoryFromCarrier(carrierResult.signedHex);
   const carrierSats = carrier.transaction.outputs[0]!.valueSatoshis;
 
   // 2. Funding inputs for escrow + fee.
   const escrowNeed = terms.amount + 1n; // amount + SEED
-  const fundsInput = selectTokenInput(
-    inputs,
-    terms.fundsCategory,
-    escrowNeed,
-  );
+  const fundsInput = selectTokenInput(inputs, terms.fundsCategory, escrowNeed);
   if (fundsInput === null) {
     throw new Error(
       `Your wallet holds no ${terms.fundsCategory.slice(0, 8)}… tokens to fund the first period.`,
@@ -196,7 +194,8 @@ export async function createSubscriptionFlow(
     network: networkPrefix(deps.network),
   });
 
-  // 3. Creation C — inputs: carrier, funds input, fee input(s).
+  // 3. Creation C — inputs: carrier, funds input, fee input(s). Signed + broadcast
+  // by the app over the same Electrum WebSocket.
   const fullInputPaths: Array<[number, "receive", number]> = [
     [0, "receive", bch.addressIndex],
     [1, "receive", fundsInput.addressIndex],
@@ -209,15 +208,14 @@ export async function createSubscriptionFlow(
     ),
   ];
 
-  const signedCreation = await deps.sign({
+  const creationResult = await deps.signAndBroadcast({
     unsignedHex: binToHex(encodeTransaction(creation.transaction)),
     sourceOutputs: creation.sourceOutputs,
     inputPaths: fullInputPaths,
-    broadcast: true,
     userPrompt: "Create subscription (2 of 2)",
   });
-  const txid = binToHex(hashTransactionUiOrder(hexToBin(signedCreation)));
-  if (txid.length !== 64) {
+  const txid = creationResult.txid;
+  if (txid !== binToHex(hashTransactionUiOrder(hexToBin(creationResult.signedHex)))) {
     throw new Error("The wallet did not return a valid creation transaction.");
   }
 
@@ -228,6 +226,3 @@ export async function createSubscriptionFlow(
 
   return { stateCategory, txid, covenantAddress: creation.covenantAddress };
 }
-
-/** Re-export so callers can build a prepared-tx-shaped object for tests. */
-export type { PreparedTransaction };

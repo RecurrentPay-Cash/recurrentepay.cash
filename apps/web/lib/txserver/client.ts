@@ -6,6 +6,10 @@
  * the bearer token from `POST /auth/session`; the token is persisted in
  * `localStorage` so a refresh keeps the session.
  *
+ * **Covenant actions are not here.** The app builds, signs and broadcasts them
+ * itself with the shared builder over Electrum WebSocket (add-app-side-tx); the
+ * txserver no longer exposes `prepare/*`/`broadcast/*` for user actions.
+ *
  * No React here — this module is framework-agnostic and unit-testable with a
  * mocked `fetch`.
  */
@@ -19,11 +23,9 @@ import type {
   NotificationView,
   PlanUpsertInput,
   PlanView,
-  PreparedTransaction,
   PullView,
   ScheduledCancelView,
   Session,
-  SignableInput,
   SubscriptionStatus,
   SubscriptionView,
   WalletUtxo,
@@ -370,118 +372,6 @@ export class TxServerClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Actions (prepare → wallet-sign → broadcast)
-  // ---------------------------------------------------------------------------
-
-  async prepareTokenFund(
-    stateCategory: string,
-    body: { funderInput: RawTokenInput; strayInputs?: RawTokenInput[] },
-  ): Promise<PreparedTransaction & { total: string }> {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/fund-token/prepare`,
-      { method: "POST", json: body },
-    );
-  }
-
-  async broadcastTokenFund(
-    stateCategory: string,
-    signedHex: string,
-  ): Promise<{ stateCategory: string; txid: string }> {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/fund-token/broadcast`,
-      { method: "POST", json: { signedHex } },
-    );
-  }
-
-  async prepareTokenWithdraw(
-    stateCategory: string,
-    body: { supporterInput?: RawInput; strayInputs?: RawTokenInput[] },
-  ): Promise<
-    PreparedTransaction & { gross: string; fee: string; payout: string; retained: string }
-  > {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/withdraw-token/prepare`,
-      { method: "POST", json: body },
-    );
-  }
-
-  async broadcastTokenWithdraw(
-    stateCategory: string,
-    signedHex: string,
-  ): Promise<{ stateCategory: string; txid: string }> {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/withdraw-token/broadcast`,
-      { method: "POST", json: { signedHex } },
-    );
-  }
-
-  async prepareTokenReactivate(
-    stateCategory: string,
-    body: { fundingInputs: RawTokenInput[] },
-  ): Promise<
-    PreparedTransaction & { supporteeAmount: string; fee: string; newFunds: string }
-  > {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/reactivate-token/prepare`,
-      { method: "POST", json: body },
-    );
-  }
-
-  async broadcastTokenReactivate(
-    stateCategory: string,
-    signedHex: string,
-  ): Promise<{ stateCategory: string; txid: string }> {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/reactivate-token/broadcast`,
-      { method: "POST", json: { signedHex } },
-    );
-  }
-
-  async prepareOracleWithdraw(
-    stateCategory: string,
-    body: { supporterInput?: RawInput },
-  ): Promise<
-    PreparedTransaction & { gross: string; fee: string; payout: string; retained: string }
-  > {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/withdraw/prepare`,
-      { method: "POST", json: body },
-    );
-  }
-
-  async broadcastOracleWithdraw(
-    stateCategory: string,
-    signedHex: string,
-  ): Promise<{ stateCategory: string; txid: string }> {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/withdraw/broadcast`,
-      { method: "POST", json: { signedHex } },
-    );
-  }
-
-  async prepareOracleReactivate(
-    stateCategory: string,
-    body: { fundingInputs: RawInput[] },
-  ): Promise<
-    PreparedTransaction & { supporteeAmount: string; fee: string; newFunds: string }
-  > {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/reactivate/prepare`,
-      { method: "POST", json: body },
-    );
-  }
-
-  async broadcastOracleReactivate(
-    stateCategory: string,
-    signedHex: string,
-  ): Promise<{ stateCategory: string; txid: string }> {
-    return this.request(
-      `/subscriptions/${encodeURIComponent(stateCategory)}/reactivate/broadcast`,
-      { method: "POST", json: { signedHex } },
-    );
-  }
-
-  // ---------------------------------------------------------------------------
   // Transport
   // ---------------------------------------------------------------------------
 
@@ -526,55 +416,10 @@ export class TxServerClient {
   }
 }
 
-/** A raw presence/funding input (P2PKH) — no key. */
-export interface RawInput {
-  txid: string;
-  vout: number;
-  satoshis: string;
-  lockingBytecode: string;
-}
-
-/** A raw token input: a `RawInput` plus category and fungible amount. */
-export interface RawTokenInput extends RawInput {
-  category: string;
-  amount: string;
-}
-
 function safeJson(text: string): unknown {
   try {
     return JSON.parse(text);
   } catch {
     return text;
   }
-}
-
-/** Normalize a wallet UTXO into the raw input a prepare route expects. */
-export function toRawInput(utxo: WalletUtxo): RawInput {
-  return {
-    txid: utxo.txid,
-    vout: utxo.vout,
-    satoshis: utxo.satoshis,
-    lockingBytecode: utxo.lockingBytecode,
-  };
-}
-
-/** Normalize a token wallet UTXO into a raw token input. */
-export function toRawTokenInput(utxo: WalletUtxo): RawTokenInput {
-  if (utxo.token === undefined || utxo.token === null) {
-    throw new Error("wallet UTXO carries no token");
-  }
-  return {
-    ...toRawInput(utxo),
-    category: utxo.token.category,
-    amount: utxo.token.amount,
-  };
-}
-
-/** `SignableInput` guard for callers that only get partial data. */
-export function isSignableInput(value: unknown): value is SignableInput {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as SignableInput).inputIndex === "number"
-  );
 }

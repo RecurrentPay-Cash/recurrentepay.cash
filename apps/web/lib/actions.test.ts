@@ -2,10 +2,13 @@ import { describe, expect, it } from "vitest";
 import { CashAddressType, encodeCashAddress, hexToBin } from "@bitauth/libauth";
 import type { WalletUtxo } from "@/lib/txserver";
 import {
-  assertPrepared,
+  assertSigned,
   inputPathsFor,
   selectBchInput,
   selectTokenInput,
+  selectTokenInputs,
+  toCovenantUtxo,
+  toSpendInput,
   walletInputs,
   type WalletInput,
 } from "./actions";
@@ -17,8 +20,8 @@ const LOCK0 = "76a914" + PKH0 + "88ac";
 const LOCK1 = "76a914" + PKH1 + "88ac";
 
 const ADDRESSES: DerivedAddress[] = [
-  { index: 0, address: cashaddr(PKH0), pkh: PKH0, pubkey: new Uint8Array() },
-  { index: 1, address: cashaddr(PKH1), pkh: PKH1, pubkey: new Uint8Array() },
+  { index: 0, address: cashaddr(PKH0), lockingBytecode: LOCK0, pkh: PKH0, pubkey: new Uint8Array() },
+  { index: 1, address: cashaddr(PKH1), lockingBytecode: LOCK1, pkh: PKH1, pubkey: new Uint8Array() },
 ];
 
 function utxo(overrides: Partial<WalletUtxo> = {}): WalletUtxo {
@@ -52,7 +55,6 @@ describe("wallet action input selection", () => {
   });
 
   it("matches by locking bytecode when the address prefix differs (mainnet)", () => {
-    // The txserver currently encodes `bchtest:` even for a mainnet pkh.
     const inputs = walletInputs(
       [utxo({ address: "bchtest:qnotavalidaddress", lockingBytecode: LOCK1 })],
       ADDRESSES,
@@ -80,73 +82,88 @@ describe("wallet action input selection", () => {
     expect(selectTokenInput(inputs, "bb")).toBeNull();
   });
 
-  it("rejects a prepare response without sourceOutputs", () => {
-    expect(() =>
-      assertPrepared({
-        unsignedHex: "00",
-        signableInputs: [{ inputIndex: 0, address: "x" }],
-        sourceOutputs: [],
-      }),
-    ).toThrow(/sourceOutputs/);
-  });
-
-  it("rejects a prepare response without an unsigned tx", () => {
-    expect(() =>
-      assertPrepared({
-        unsignedHex: "",
-        signableInputs: [],
-        sourceOutputs: [{}],
-      }),
-    ).toThrow(/unsigned transaction/);
-  });
-
-  it("builds inputPaths from signable inputs", () => {
-    expect(
-      inputPathsFor({
-        unsignedHex: "00",
-        sourceOutputs: [{}],
-        signableInputs: [
-          { inputIndex: 0, address: "a", addressIndex: 2 },
-          { inputIndex: 3, address: "b" },
-        ],
-      }),
-    ).toEqual([
-      [0, "receive", 2],
-      [3, "receive", 0],
-    ]);
-  });
-
-  it("maps a signable input address to the derived receive index by pkh", () => {
-    const addresses: DerivedAddress[] = [
-      {
-        index: 0,
-        address: cashaddr("11".repeat(20)),
-        pkh: "11".repeat(20),
-        pubkey: new Uint8Array(),
-      },
-      {
-        index: 4,
-        address: cashaddr("44".repeat(20)),
-        pkh: "44".repeat(20),
-        pubkey: new Uint8Array(),
-      },
+  it("accumulates several token inputs until the minimum is met", () => {
+    const inputs = [
+      input(0, { txid: "01", token: { category: "aa", amount: "100" } }),
+      input(1, { txid: "02", token: { category: "aa", amount: "200" } }),
+      input(2, { txid: "03", token: { category: "aa", amount: "400" } }),
     ];
+    expect(selectTokenInputs(inputs, "aa", 350n).map((i) => i.utxo.txid)).toEqual(["01", "02", "03"]);
+    expect(selectTokenInputs(inputs, "aa", 50n)).toHaveLength(1);
+    expect(selectTokenInputs(inputs, "aa", 1000n)).toEqual([]);
+  });
+
+  it("adapts a wallet UTXO to the shared builder's spend input", () => {
+    expect(
+      toSpendInput(
+        utxo({ satoshis: "2000", token: { category: "cc", amount: "500" } }),
+      ),
+    ).toEqual({
+      txid: "aa",
+      vout: 0,
+      satoshis: 2000n,
+      lockingBytecode: LOCK0,
+      token: { category: "cc", amount: 500n },
+    });
+  });
+
+  it("adapts an Electrum UTXO to a covenant UTXO (display categories)", () => {
+    expect(
+      toCovenantUtxo(
+        {
+          txid: "ab".repeat(32),
+          vout: 1,
+          satoshis: 1000n,
+          height: 10,
+          category: "cc".repeat(32),
+          amount: 500n,
+          nft: { capability: "mutable", commitment: "ff" },
+        },
+        LOCK0,
+      ),
+    ).toEqual({
+      txid: "ab".repeat(32),
+      vout: 1,
+      satoshis: 1000n,
+      lockingBytecode: LOCK0,
+      token: {
+        category: "cc".repeat(32),
+        amount: 500n,
+        nft: { capability: "mutable", commitment: "ff" },
+      },
+    });
+  });
+});
+
+describe("inputPathsFor", () => {
+  it("maps a signable input's pkh back to the derived receive index", () => {
     expect(
       inputPathsFor(
         {
-          unsignedHex: "00",
-          sourceOutputs: [{}],
           signableInputs: [
-            { inputIndex: 0, address: cashaddr("44".repeat(20)) },
-            { inputIndex: 1, address: cashaddr("11".repeat(20)) },
+            { index: 2, lockingBytecode: LOCK1, satoshis: "1", address: "" },
+            { index: 3, lockingBytecode: LOCK0, satoshis: "1", address: "" },
+            { index: 4, lockingBytecode: "76a914" + "99".repeat(20) + "88ac", satoshis: "1", address: "" },
           ],
         },
-        addresses,
+        ADDRESSES,
       ),
     ).toEqual([
-      [0, "receive", 4],
-      [1, "receive", 0],
+      [2, "receive", 1],
+      [3, "receive", 0],
+      [4, "receive", 0],
     ]);
+  });
+});
+
+describe("assertSigned", () => {
+  it("accepts a signed transaction hex", () => {
+    expect(assertSigned("0100" + "ab".repeat(30))).toBe("0100" + "ab".repeat(30));
+  });
+
+  it("rejects an empty or non-hex wallet reply", () => {
+    expect(() => assertSigned("")).toThrow(/signed transaction/);
+    expect(() => assertSigned("zz")).toThrow(/signed transaction/);
   });
 });
 

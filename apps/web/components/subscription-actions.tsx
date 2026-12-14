@@ -1,33 +1,30 @@
 "use client";
 
 /**
- * Wallet-signed subscription actions: fund (top-up), withdraw, reactivate.
+ * Wallet-signed subscription actions: fund (top-up), withdraw, reactivate, and
+ * the mutual modify/migrate (the counter-party's acceptance).
  *
- * Each action runs `txserver prepare → WizardConnect sign → txserver broadcast`
- * against the caller's wallet UTXOs. Input selection uses the derived receive
- * addresses so the wallet can build `inputPaths`. If the txserver does not yet
- * return `sourceOutputs` (handoff §5) or expose the funds category (handoff §15)
- * the action surfaces a clear error instead of faking a signature.
+ * Each action runs entirely in the app (add-app-side-tx):
+ *
+ *   read the covenant from Electrum-over-WSS → build with the shared builder →
+ *   the wallet signs → the app broadcasts over the same Electrum WebSocket.
+ *
+ * There is no `prepare/*` call. `fund` needs a funds-category token UTXO;
+ * `withdraw` needs a plain BCH UTXO for the supporter's presence; the network
+ * fee comes from a wallet BCH UTXO. `modify`/`migrate` are **two-signature**: the
+ * app builds the tx with both parties' presence inputs (the counterparty is the
+ * proposal's initiator), this party signs, and the signed tx is handed back for
+ * the counterparty to sign and relay — it is never broadcast alone.
  */
 import { useState } from "react";
 import Button from "./ui/button";
 import Dialog from "./ui/dialog";
 import { useToast } from "./ui/toast";
 import { useWallet } from "./wallet-provider";
-import { usePreparedAction } from "@/lib/use-action";
-import {
-  selectBchInput,
-  selectTokenInput,
-  walletInputs,
-} from "@/lib/actions";
-import {
-  toRawInput,
-  toRawTokenInput,
-  txserver,
-  type SubscriptionView,
-} from "@/lib/txserver";
+import { useAction } from "@/lib/use-action";
+import type { SubscriptionView } from "@/lib/txserver";
 
-type ActionKind = "fund" | "withdraw" | "reactivate";
+type ActionKind = "fund" | "withdraw" | "reactivate" | "accept";
 
 const COPY: Record<ActionKind, { title: string; description: string; confirm: string }> = {
   fund: {
@@ -48,157 +45,88 @@ const COPY: Record<ActionKind, { title: string; description: string; confirm: st
       "Waives the arrears, pays the supportee the remaining balance, and starts fresh fully-funded periods. This is the only way to resume a paused subscription.",
     confirm: "Reactivate",
   },
+  accept: {
+    title: "Accept new terms",
+    description:
+      "Builds the two-signature tx for the supportee's proposed terms with both parties present. You sign your part; the supportee signs the other before it is broadcast.",
+    confirm: "Sign the new terms",
+  },
 };
+
+/**
+ * The terms the supportee proposed (the warp-wired view keeps them on the sub).
+ * `modify` carries `amountNext`/`periodNext`; `migrate` adds the new category.
+ */
+interface ProposedTermsView {
+  kind: "modify" | "migrate";
+  amountNext?: string;
+  periodNext?: number;
+  newFundsCategory?: string;
+  newAmount?: string;
+  newAmountNext?: string;
+  /** The initiator's presence UTXO (the supportee; the second signature). */
+  counterpartyInput?: { txid: string; vout: number; pkh: string; satoshis?: bigint };
+}
 
 export default function SubscriptionActions({
   view,
   onChanged,
+  proposal,
 }: {
   view: SubscriptionView;
   onChanged?: () => void;
+  /** A pending `modify`/`migrate` proposal this party accepts (two-signature). */
+  proposal?: ProposedTermsView;
 }) {
   const wallet = useWallet();
   const toast = useToast();
   const [open, setOpen] = useState<ActionKind | null>(null);
-  const { run, busy, error } = usePreparedAction(onChanged);
+  const { run, busy, error } = useAction(onChanged);
 
   const isSupporter = view.role === "supporter";
   const isPaused = view.status === "paused";
 
-  async function loadInputs() {
-    const utxos = await wallet.walletUtxos();
-    return walletInputs(utxos, wallet.addresses);
-  }
-
-  /**
-   * The sub's funds category. The view does not expose it directly (handoff §15),
-   * so fall back to the linked plan's `asset` when it is a 32-byte category.
-   */
-  async function resolveFundsCategory(): Promise<string | undefined> {
-    if (view.fundsCategory !== undefined) return view.fundsCategory;
-    if (view.channelId === undefined) return undefined;
-    try {
-      const channel = await txserver.getChannel(view.channelId);
-      const plan = channel.plans.find((candidate) => candidate.id === view.planId);
-      const asset = plan?.asset;
-      return asset !== undefined && /^[0-9a-f]{64}$/i.test(asset)
-        ? asset
-        : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
   async function execute(kind: ActionKind) {
-    try {
-      const inputs = await loadInputs();
-      if (kind === "fund") {
-        if (view.assetType === "oracle") {
-          throw new Error(
-            "Oracle top-up is not exposed by the txserver yet (handoff §16).",
-          );
-        }
-        const fundsCategory = await resolveFundsCategory();
-        if (fundsCategory === undefined) {
-          throw new Error(
-            "The subscription's token category is not available (handoff §15).",
-          );
-        }
-        const input = selectTokenInput(
-          inputs,
-          fundsCategory,
-          BigInt(view.amountNext),
-        );
-        if (input === null) {
-          throw new Error("Your wallet holds no matching token to top up with.");
-        }
-        const result = await run(
-          () =>
-            txserver.prepareTokenFund(view.stateCategory, {
-              funderInput: toRawTokenInput(input.utxo),
-            }),
-          (signed) => txserver.broadcastTokenFund(view.stateCategory, signed),
-        );
-        return result;
-      }
-
-      if (kind === "withdraw") {
-        const input = selectBchInput(inputs);
-        if (input === null) {
-          throw new Error("Your wallet holds no BCH to pay the presence input.");
-        }
-        if (view.assetType === "oracle") {
-          return run(
-            () =>
-              txserver.prepareOracleWithdraw(view.stateCategory, {
-                supporterInput: toRawInput(input.utxo),
-              }),
-            (signed) => txserver.broadcastOracleWithdraw(view.stateCategory, signed),
-          );
-        }
-        return run(
-          () =>
-            txserver.prepareTokenWithdraw(view.stateCategory, {
-              supporterInput: toRawInput(input.utxo),
-            }),
-          (signed) => txserver.broadcastTokenWithdraw(view.stateCategory, signed),
-        );
-      }
-
-      // reactivate
-      if (view.assetType === "oracle") {
-        const input = selectBchInput(inputs);
-        if (input === null) {
-          throw new Error("Your wallet holds no BCH to fund the fresh period.");
-        }
-        return run(
-          () =>
-            txserver.prepareOracleReactivate(view.stateCategory, {
-              fundingInputs: [toRawInput(input.utxo)],
-            }),
-          (signed) => txserver.broadcastOracleReactivate(view.stateCategory, signed),
-        );
-      }
-      const fundsCategory = await resolveFundsCategory();
-      if (fundsCategory === undefined) {
-        throw new Error(
-          "The subscription's token category is not available (handoff §15).",
-        );
-      }
-      const input = selectTokenInput(
-        inputs,
-        fundsCategory,
-        BigInt(view.amountNext),
-      );
-      if (input === null) {
-        throw new Error("Your wallet holds no matching token for the fresh period.");
-      }
-      return run(
-        () =>
-          txserver.prepareTokenReactivate(view.stateCategory, {
-            fundingInputs: [toRawTokenInput(input.utxo)],
-          }),
-        (signed) => txserver.broadcastTokenReactivate(view.stateCategory, signed),
-      );
-    } catch (cause) {
-      toast(cause instanceof Error ? cause.message : "The action failed.", "error");
-      return null;
+    if (view.assetType === "oracle") {
+      throw new Error("Oracle (BCH) subscriptions are read-only in the app for now.");
     }
+    if (view.fundsCategory === undefined || view.fundsCategory === "") {
+      throw new Error("This subscription's token category is not available; refresh the page.");
+    }
+    if (kind === "accept") {
+      return run(acceptRequest(view, proposal));
+    }
+    return run({
+      stateCategory: view.stateCategory,
+      fundsCategory: view.fundsCategory,
+      action: kind,
+    });
   }
 
   async function onConfirm(kind: ActionKind) {
-    const result = await execute(kind);
-    if (result !== null) {
-      setOpen(null);
-      toast(`${COPY[kind].title} broadcast`);
+    try {
+      const result = await execute(kind);
+      if (result !== null) {
+        setOpen(null);
+        if (result.txid === null) {
+          // Two-signature: this party signed; the counterparty signs, then relays.
+          toast("Signed — waiting for the other party to sign and relay");
+        } else {
+          toast(`${COPY[kind].title} broadcast`);
+        }
+      }
+    } catch (cause) {
+      toast(cause instanceof Error ? cause.message : "The action failed.", "error");
     }
   }
 
-  const actions: ActionKind[] = isSupporter
-    ? isPaused
+  const actions: ActionKind[] = !isSupporter
+    ? proposal === undefined || proposal.counterpartyInput === undefined
+      ? []
+      : ["accept"]
+    : isPaused
       ? ["reactivate"]
-      : ["fund", "withdraw"]
-    : [];
+      : ["fund", "withdraw"];
 
   if (actions.length === 0) return <span className="hidden" />;
 
@@ -236,4 +164,38 @@ export default function SubscriptionActions({
       </Dialog>
     </>
   );
+}
+
+/** The two-signature request for a pending modify/migrate proposal. */
+function acceptRequest(
+  view: SubscriptionView,
+  proposal: ProposedTermsView | undefined,
+): Parameters<ReturnType<typeof useAction>["run"]>[0] {
+  if (proposal === undefined || proposal.counterpartyInput === undefined) {
+    throw new Error("There is no pending proposal to accept.");
+  }
+  const base = {
+    stateCategory: view.stateCategory,
+    fundsCategory: view.fundsCategory ?? "",
+    counterpartyInput: proposal.counterpartyInput,
+  };
+  if (proposal.kind === "modify") {
+    return {
+      ...base,
+      action: "modify",
+      terms: {
+        amountNext: BigInt(proposal.amountNext ?? "0"),
+        periodNext: proposal.periodNext ?? 0,
+      },
+    };
+  }
+  return {
+    ...base,
+    action: "migrate",
+    migrate: {
+      newFundsCategory: proposal.newFundsCategory ?? "",
+      newAmount: BigInt(proposal.newAmount ?? "0"),
+      newAmountNext: BigInt(proposal.newAmountNext ?? "0"),
+    },
+  };
 }

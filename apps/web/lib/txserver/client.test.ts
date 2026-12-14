@@ -4,10 +4,7 @@ import {
   SESSION_STORAGE_KEY,
   TxServerClient,
   createLocalSessionStore,
-  toRawInput,
-  toRawTokenInput,
 } from "./client";
-import type { WalletUtxo } from "./types";
 
 function memoryStorage() {
   const map = new Map<string, string>();
@@ -154,41 +151,6 @@ describe("TxServerClient", () => {
     });
   });
 
-  it("normalizes a wallet UTXO into a raw input", () => {
-    const utxo: WalletUtxo = {
-      txid: "aa",
-      vout: 1,
-      satoshis: "1000",
-      lockingBytecode: "76a914...88ac",
-      address: "bchtest:q",
-    };
-    expect(toRawInput(utxo)).toEqual({
-      txid: "aa",
-      vout: 1,
-      satoshis: "1000",
-      lockingBytecode: "76a914...88ac",
-    });
-    const tokenUtxo: WalletUtxo = {
-      ...utxo,
-      token: { category: "cc", amount: "500" },
-    };
-    expect(toRawTokenInput(tokenUtxo)).toMatchObject({
-      category: "cc",
-      amount: "500",
-    });
-  });
-
-  it("throws when a token input is derived from a non-token UTXO", () => {
-    expect(() =>
-      toRawTokenInput({
-        txid: "aa",
-        vout: 0,
-        satoshis: "1",
-        lockingBytecode: "x",
-        address: "y",
-      }),
-    ).toThrow(/no token/);
-  });
 
   it("marks one notification read and all notifications read", async () => {
     const calls: string[] = [];

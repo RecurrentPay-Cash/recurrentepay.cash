@@ -1,49 +1,76 @@
 "use client";
 
-/** Runs a prepare → wallet-sign → broadcast cycle for a covenant action. */
+/**
+ * Runs a build → wallet-sign → Electrum-broadcast cycle for a covenant action
+ * (add-app-side-tx task 3.2).
+ *
+ * No `prepare/*` round-trip: the action builds the unsigned tx itself with the
+ * shared builder (`@/lib/actions-flow`), the wallet signs it (WizardConnect), and
+ * the app broadcasts the signed tx over the Electrum WebSocket.
+ */
 import { useCallback, useState } from "react";
-import { assertPrepared, inputPathsFor } from "@/lib/actions";
 import { useWallet } from "@/components/wallet-provider";
-import type { PreparedTransaction } from "@/lib/txserver";
+import { electrumChain } from "@/lib/electrum";
+import {
+  runTokenAction,
+  type ActionRequest,
+  type ActionResult,
+} from "@/lib/actions-flow";
+import { p2pkhLockFromPkh } from "@/lib/wallet/derive";
 
-export interface PreparedActionRunner {
+export interface ActionRunner {
   busy: boolean;
   error: string | null;
   run: (
-    prepare: () => Promise<PreparedTransaction>,
-    broadcast: (signedHex: string) => Promise<unknown>,
-  ) => Promise<unknown | null>;
+    request: ActionRequestInput & {
+      /** Fetch the wallet's UTXOs from our Electrum server (defaults to the connected wallet). */
+      walletUtxos?: () => Promise<ActionRequest["walletUtxos"]>;
+      now?: number;
+    },
+  ) => Promise<ActionResult | null>;
   clearError: () => void;
 }
 
-export function usePreparedAction(onDone?: () => void | Promise<void>): PreparedActionRunner {
+/**
+ * The caller may supply the other party's presence UTXO as a string `pkh`; the
+ * hook derives its P2PKH lock. (The txserver's relay is the coordination point.)
+ */
+export type ActionRequestInput = Omit<ActionRequest, "walletUtxos" | "counterpartyInput"> & {
+  counterpartyInput?: Omit<NonNullable<ActionRequest["counterpartyInput"]>, "lockingBytecode"> & {
+    lockingBytecode?: string;
+    /** The counterparty's pkh (hex); its P2PKH lock is derived. */
+    pkh?: string;
+  };
+};
+
+export function useAction(onDone?: () => void | Promise<void>): ActionRunner {
   const wallet = useWallet();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const run = useCallback(
-    async (
-      prepare: () => Promise<PreparedTransaction>,
-      broadcast: (signedHex: string) => Promise<unknown>,
-    ): Promise<unknown | null> => {
+  const run = useCallback<ActionRunner["run"]>(
+    async (request) => {
       setBusy(true);
       setError(null);
       try {
-        let session = wallet.session;
-        if (session === null) {
-          session = await wallet.authenticate();
+        if (!wallet.connected) {
+          throw new Error("Connect a wallet first.");
         }
-        if (session === null) {
-          throw new Error(wallet.authError ?? "Sign in with your wallet first.");
-        }
-        const prepared = await prepare();
-        assertPrepared(prepared);
-        const signed = await wallet.signTransaction({
-          unsignedHex: prepared.unsignedHex,
-          sourceOutputs: prepared.sourceOutputs,
-          inputPaths: inputPathsFor(prepared, wallet.addresses),
-        });
-        const result = await broadcast(signed);
+        const walletUtxos = request.walletUtxos ?? (() => wallet.walletUtxos());
+        const { counterpartyInput: rawCounterparty, ...rest } = request;
+        const resolved = resolveCounterparty(rawCounterparty);
+        const result = await runTokenAction(
+          {
+            chain: electrumChain(),
+            wallet: { addresses: wallet.addresses, sign: wallet.signTransaction },
+            now: request.now ?? Math.floor(Date.now() / 1000),
+          },
+          {
+            ...rest,
+            ...(resolved === undefined ? {} : { counterpartyInput: resolved }),
+            walletUtxos: await walletUtxos(),
+          },
+        );
         await onDone?.();
         return result;
       } catch (cause) {
@@ -61,5 +88,23 @@ export function usePreparedAction(onDone?: () => void | Promise<void>): Prepared
     error,
     run,
     clearError: () => setError(null),
+  };
+}
+
+/** Resolve the counterparty presence input to the builder's `CounterpartyPresence`. */
+function resolveCounterparty(
+  input: ActionRequestInput["counterpartyInput"],
+): ActionRequest["counterpartyInput"] {
+  if (input === undefined) return undefined;
+  const lockingBytecode =
+    input.lockingBytecode ?? (input.pkh === undefined ? undefined : p2pkhLockFromPkh(input.pkh));
+  if (lockingBytecode === undefined) {
+    throw new Error("The other party's presence input needs a pkh (or a P2PKH lock).");
+  }
+  return {
+    txid: input.txid,
+    vout: input.vout,
+    ...(input.satoshis === undefined ? {} : { satoshis: input.satoshis }),
+    lockingBytecode,
   };
 }

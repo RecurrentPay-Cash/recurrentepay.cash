@@ -12,6 +12,7 @@ import { UnitKey } from "@/lib/units";
 import { useWallet } from "./wallet-provider";
 import { useToast } from "./ui/toast";
 import { createSubscriptionFlow } from "@/lib/creation-flow";
+import { electrumChain } from "@/lib/electrum";
 import { txserver } from "@/lib/txserver";
 import { webConfig } from "@/lib/config";
 
@@ -84,7 +85,12 @@ export default function SubscribeWizard({
           walletUtxos: () => wallet.walletUtxos(),
           addresses: wallet.addresses,
           network: webConfig.network,
-          sign: (request) => wallet.signTransaction(request),
+          // Build → wallet-sign → broadcast over our Electrum WebSocket.
+          signAndBroadcast: async (request) => {
+            const signedHex = await wallet.signTransaction(request);
+            const txid = await electrumChain().broadcast(signedHex);
+            return { signedHex, txid };
+          },
           discover: (body) => txserver.discoverSubscription(body),
           link: (stateCategory, planId) =>
             txserver.linkSubscription(stateCategory, planId),

@@ -153,21 +153,6 @@ export interface WalletUtxo {
   } | null;
 }
 
-/** A signable input returned by a prepare route. */
-export interface SignableInput {
-  inputIndex: number;
-  address: string;
-  /** HD receive-path index, when the server can determine it. */
-  addressIndex?: number;
-}
-
-export interface PreparedTransaction {
-  unsignedHex: string;
-  signableInputs: SignableInput[];
-  /** Source outputs per input, in tx order (WizardConnect `sourceOutputs`). */
-  sourceOutputs: unknown[];
-}
-
 export interface AutoCancelPolicyInput {
   thresholdPeriods: number;
   graceSeconds: number;

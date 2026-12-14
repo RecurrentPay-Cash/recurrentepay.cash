@@ -25,6 +25,24 @@ describe("resolveConfig", () => {
     ).toBe("testnet");
   });
 
+  it("defaults the Electrum WSS URL to the local websockify proxy", () => {
+    expect(resolveConfig({}).electrumWssUrl).toBe("ws://localhost:50003");
+  });
+
+  it("takes our own proxied Electrum WSS endpoint from the env", () => {
+    expect(
+      resolveConfig({ NEXT_PUBLIC_ELECTRUM_WSS_URL: "wss://electrum.recurrentpay.cash" })
+        .electrumWssUrl,
+    ).toBe("wss://electrum.recurrentpay.cash");
+  });
+
+  it("keeps a misconfigured Electrum URL verbatim so the client fails loudly", () => {
+    expect(
+      resolveConfig({ NEXT_PUBLIC_ELECTRUM_WSS_URL: "tcp://chipnet.imaginary.cash:50001" })
+        .electrumWssUrl,
+    ).toBe("tcp://chipnet.imaginary.cash:50001");
+  });
+
   it("defaults an unknown network to mainnet", () => {
     expect(resolveConfig({ NEXT_PUBLIC_BCH_NETWORK: "moon" }).network).toBe(
       "mainnet",
