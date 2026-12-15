@@ -198,10 +198,11 @@ export class TokenActionsService {
    * supporter reclaim `escrow − gross − retained` (plus any same-cat strays). The
    * supporter's presence input is an unsigned placeholder the client signs.
    */
-  // NOTE (review F5): the build* helpers below are retained only as reference/parity
-  // fixtures — the web app builds withdraw/reactivate/fund with the shared builder and
-  // this server no longer exports them. Remove them (and their tests) once the token
-  // actions are fully off these helpers.
+  // NOTE (review F5): these build* helpers have no production caller since the
+  // `prepare/*` routes were removed (the app builds with the shared builder). They
+  // are retained because the broadcast/relay tests use them to construct the
+  // client-signed tx they feed the relay. Move those fixtures onto the shared
+  // builder, then delete these.
   async buildTokenWithdraw(
     sub: Subscription,
     options: BuildTokenWithdrawOptions,
